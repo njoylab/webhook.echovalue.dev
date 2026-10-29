@@ -1,0 +1,232 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { it } from "node:test";
+import { runInNewContext } from "node:vm";
+
+const source = readFileSync(new URL("../../public/app.js", import.meta.url), "utf8");
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+type Handler = (event?: { data: string }) => unknown;
+
+// Small DOM/transport boundary; the unmodified browser script owns rendering and state.
+class Element {
+  style: Record<string, string> = {};
+  classList = { add() {}, remove() {}, toggle() {} };
+  dataset: Record<string, string> = {};
+  textContent: string | number = "";
+  hidden = false;
+  disabled = false;
+  children: Element[] = [];
+  parent?: Element;
+  handlers = new Map<string, Handler>();
+  private html = "";
+  set innerHTML(value: string) {
+    this.html = value;
+    this.children = [];
+  }
+  get innerHTML() {
+    return this.html;
+  }
+  addEventListener(name: string, handler: Handler) {
+    this.handlers.set(name, handler);
+  }
+  prepend(child: Element) {
+    child.parent = this;
+    this.children.unshift(child);
+  }
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this);
+  }
+}
+
+function browser(path: string, fetcher: (url: string, options?: RequestInit) => Promise<Response>) {
+  const elements = new Map<string, Element>();
+  const get = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id) as Element;
+  };
+  const connections: EventSourceStub[] = [];
+  const timers: Array<() => void> = [];
+  class EventSourceStub {
+    static CLOSED = 2;
+    readyState = 1;
+    handlers = new Map<string, Handler>();
+    constructor() {
+      connections.push(this);
+    }
+    addEventListener(name: string, handler: Handler) {
+      this.handlers.set(name, handler);
+    }
+    emit(name: string, data: unknown = {}) {
+      return this.handlers.get(name)?.({ data: JSON.stringify(data) });
+    }
+    close() {
+      this.readyState = 2;
+    }
+  }
+  let redirected: string | undefined;
+  runInNewContext(source, {
+    window: {
+      location: {
+        pathname: path,
+        protocol: "http:",
+        host: "localhost",
+        replace: (url: string) => {
+          redirected = url;
+        },
+      },
+      addEventListener() {},
+    },
+    document: {
+      getElementById: get,
+      documentElement: { setAttribute() {} },
+      createElement: () => new Element(),
+      querySelectorAll: () => get("request-list-sidebar").children,
+      querySelector: (selector: string) =>
+        get("request-list-sidebar").children.find((entry) =>
+          selector.includes(`"${entry.dataset.id}"`),
+        ),
+    },
+    CSS: { escape: (value: string) => value },
+    TextEncoder,
+    EventSource: EventSourceStub,
+    fetch: fetcher,
+    setTimeout: (callback: () => void) => {
+      timers.push(callback);
+      return timers.length;
+    },
+    clearTimeout: (id: number) => {
+      timers[id - 1] = () => {};
+    },
+  });
+  return { get, connections, timers, redirect: () => redirected };
+}
+
+const ok = () => Promise.resolve(Response.json({ id: "example12345" }));
+const request = (id: string, body = "{}") => ({
+  id,
+  method: "POST",
+  path: "/w/example12345",
+  timestamp: 1000,
+  size: body.length,
+  body,
+  contentType: "text/plain",
+  headers: {},
+  queryParams: {},
+});
+
+it("does not redirect on creation failures and explains retryable errors", async () => {
+  for (const [status, data] of [
+    [429, { error: "busy" }],
+    [500, { error: "failed" }],
+    [200, {}],
+  ] as const) {
+    const page = browser("/", async () =>
+      Response.json(data, { status, headers: { "Retry-After": "30" } }),
+    );
+    await flush();
+    assert.equal(page.redirect(), undefined);
+    assert.match(page.get("app").innerHTML, /Unable to create session/);
+    if (status === 429) assert.match(page.get("app").innerHTML, /30 seconds/);
+  }
+  const page = browser("/", ok);
+  await flush();
+  assert.equal(page.redirect(), "/s/example12345");
+});
+
+it("does not open an inspector when session validation fails", async () => {
+  for (const status of [404, 429, 500]) {
+    const page = browser("/s/example12345", async () => Response.json({}, { status }));
+    await flush();
+    assert.equal(page.connections.length, 0);
+    assert.match(
+      page.get("app").innerHTML,
+      status === 404 ? /Session not found/ : /Unable to load session/,
+    );
+  }
+  const page = browser("/", async () => {
+    throw new Error("offline");
+  });
+  await flush();
+  assert.match(page.get("app").innerHTML, /Unable to create session/);
+});
+
+it("deduplicates events, bounds history, and replaces stale history on reconnection", async () => {
+  const page = browser("/s/example12345", ok);
+  await flush();
+  const stream = page.connections[0];
+  stream.emit("request", request("first"));
+  stream.emit("request", request("first"));
+  assert.equal(page.get("request-count").textContent, 1);
+  for (let i = 0; i < 100; i++) stream.emit("request", request(`new-${i}`));
+  assert.equal(page.get("request-count").textContent, 100);
+  assert.equal(page.get("request-list-sidebar").children.length, 100);
+  assert.ok(
+    !page.get("request-list-sidebar").children.some((entry) => entry.dataset.id === "first"),
+  );
+  stream.emit("reset", { maxRequests: 100, maxBytes: 8 * 1024 * 1024 });
+  stream.emit("ready");
+  assert.equal(page.get("request-count").textContent, "0");
+  assert.equal(page.get("detail-request-content").innerHTML, "");
+  for (let i = 0; i < 9; i++)
+    stream.emit("request", request(`large-${i}`, "x".repeat(1024 * 1024)));
+  assert.equal(page.get("request-count").textContent, 7);
+});
+
+it("shows clear failures and does not erase arrivals after the cleared event", async () => {
+  let successful = false;
+  let page: ReturnType<typeof browser>;
+  page = browser("/s/example12345", async (_url, options) => {
+    if (options?.method !== "DELETE") return Response.json({});
+    if (!successful) return Response.json({}, { status: 429 });
+    page.connections[0].emit("cleared");
+    page.connections[0].emit("request", request("after-clear"));
+    return Response.json({ cleared: true });
+  });
+  await flush();
+  page.connections[0].emit("request", request("before"));
+  await page.get("clear-btn").handlers.get("click")?.();
+  assert.equal(page.get("request-count").textContent, 1);
+  assert.equal(page.get("action-error").hidden, false);
+  assert.match(String(page.get("action-error").textContent), /busy/);
+  successful = true;
+  await page.get("clear-btn").handlers.get("click")?.();
+  assert.equal(page.get("request-count").textContent, 1);
+  assert.equal(page.get("request-list-sidebar").children[0].dataset.id, "after-clear");
+});
+
+it("stops reconnecting after session expiry and retries a recoverable closed stream", async () => {
+  let status = 200;
+  const page = browser("/s/example12345", async () => Response.json({}, { status }));
+  await flush();
+  page.connections[0].close();
+  status = 429;
+  await page.connections[0].emit("error");
+  assert.equal(page.timers.length, 1);
+  status = 200;
+  page.timers[0]();
+  assert.equal(page.connections.length, 2);
+  status = 404;
+  await page.connections[1].emit("error");
+  assert.equal(page.connections[1].readyState, 2);
+  assert.match(page.get("app").innerHTML, /Session not found/);
+});
+
+it("ignores a stale error response after the stream has recovered", async () => {
+  let finish!: (response: Response) => void;
+  let revalidating = false;
+  const page = browser("/s/example12345", () =>
+    revalidating
+      ? new Promise<Response>((resolve) => {
+          finish = resolve;
+        })
+      : ok(),
+  );
+  await flush();
+  revalidating = true;
+  const pending = page.connections[0].emit("error");
+  page.connections[0].emit("ready");
+  finish(Response.json({}, { status: 429, headers: { "Retry-After": "30" } }));
+  await pending;
+  assert.equal(page.get("status-text").textContent, "Connected");
+  assert.equal(page.connections[0].readyState, 1);
+});

@@ -94,9 +94,20 @@ Returns session metadata and all captured requests.
 SSE stream that pushes new requests in real-time.
 
 **Events:**
-- `ready` — stream is open and listening
+- `reset` — replace local history before replay; includes `maxRequests` and `maxBytes`
+- `ready` — initial history replay is complete
 - `request` — new request captured (same shape as above)
+- `cleared` — remove local history after a successful clear
 - `ping` — keepalive every 30 seconds
+
+Every connection replays a fresh snapshot, including reconnects with `Last-Event-ID`.
+Clients should deduplicate request IDs and apply the limits supplied by `reset`.
+Expired or evicted sessions close their streams. Connection limits return `429`
+with `Retry-After`; slow consumers are disconnected and can reconnect to resync.
+
+### `DELETE /api/sessions/:id/requests`
+
+Clears captured requests and broadcasts `cleared` to connected clients.
 
 ### `ANY /w/:id`
 
@@ -120,16 +131,61 @@ Health check endpoint for load balancers and container orchestrators.
 
 | Parameter | Value |
 |---|---|
-| Session TTL | 24 hours |
+| Session TTL | 24 hours from creation |
 | Max requests per session | 100 |
 | Max concurrent sessions | 10,000 |
-| Max body size | 1 MB |
+| Max body size | 1 MiB, measured while reading; oversized bodies return 413 |
+| Stored request data per session | 8 MiB; oldest requests discarded |
+| Total stored request data | 64 MiB; oldest other sessions evicted |
+| Concurrent body reads | 32; excess uploads return 503 with Retry-After |
+| Body read timeout | 30 seconds total; unfinished uploads return 408 without being stored |
+| Rate-limit client counters | 10,000; new clients receive 503 at capacity until counters expire |
+| SSE connections | 16 total, 5 per session |
+| Pending data per SSE connection | 8 MiB or 128 events |
+| SSE write timeout | 15 seconds |
+
+Storage budgets count UTF-8 serialized requests, including headers and metadata.
+They are not a hard limit on process memory: runtime objects, active uploads and
+SSE buffers require additional RAM. Sessions may disappear before 24 hours on
+restart or when capacity is reached. Keep deployment at a single instance unless
+session routing and shared state are added.
 
 ## Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `PORT` | `3000` | HTTP port to listen on |
+| `TRUSTED_PROXY_CIDRS` | empty | Comma-separated proxy IP addresses or CIDRs allowed to supply client IPs |
+
+## Client IPs and reverse proxies
+
+The rate limiter allows 30 requests per minute per resolved client IP, shared
+between API and webhook routes. The inspector records the same resolved IP;
+captured headers remain unchanged for debugging.
+
+By default, only the connection's socket IP is used. Client-supplied
+`X-Forwarded-For` and `X-Real-IP` cannot change that identity. IPv6 and IPv4-mapped
+IPv6 addresses are normalized so alternate spellings share the same counter.
+
+Behind Coolify/Traefik, configure `TRUSTED_PROXY_CIDRS` with the actual addresses
+of the proxy hops you control, as seen from the application container. For
+example, `TRUSTED_PROXY_CIDRS=172.20.0.2/32` trusts that one example proxy address;
+replace it with your deployment's address. Without this configuration, users
+behind a proxy share its rate limit. Do not trust a whole container network if
+untrusted workloads can connect from it.
+
+For a trusted socket peer, `X-Forwarded-For` is walked from right to left, stopping
+at the first untrusted address. The proxy must append the actual connecting
+client to that header, or replace it with a verified chain. `X-Real-IP` is used
+only when `X-Forwarded-For` is absent, and must be overwritten by the trusted
+proxy. Other IP forwarding headers are ignored. A malformed relevant hop or a
+chain longer than 32 entries falls back to the socket IP. Missing transport
+metadata uses a shared unknown-client counter and records a null IP.
+
+Invalid configuration prevents startup; wildcards and `/0` networks are rejected.
+Use IPv4 notation for IPv4-mapped CIDRs. Configure every trusted hop explicitly
+when there is more than one reverse proxy. The repository does not contain the
+live Coolify network addresses, so they must be verified before deployment.
 
 ## License
 

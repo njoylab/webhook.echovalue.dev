@@ -63,7 +63,7 @@
     <p>echoValue is designed to be ephemeral:</p>
     <ul>
       <li>All data is stored <strong>in memory only</strong> — no database, no disk writes</li>
-      <li>Sessions and all captured requests are <strong>automatically deleted after 24 hours</strong></li>
+      <li>Sessions expire <strong>24 hours after creation</strong> and may be removed earlier when storage is full or the service restarts</li>
       <li>We do not collect, log, or share any personal information</li>
       <li>We do not use cookies or tracking technologies</li>
       <li>IP addresses may be captured as part of request metadata and are visible only to the session owner. They are
@@ -76,8 +76,10 @@
     <p>To ensure the service remains available for everyone, the following technical limits apply:</p>
     <ul>
       <li>Maximum <strong>100 requests stored</strong> per session (older requests are discarded)</li>
-      <li>Maximum <strong>1 MB body size</strong> per request (larger bodies are truncated)</li>
-      <li>Sessions expire after <strong>24 hours</strong> of inactivity</li>
+      <li>Maximum <strong>1 MiB body size</strong> per request (larger bodies are rejected)</li>
+      <li>Maximum <strong>8 MiB of captured data per session</strong> (older requests are discarded)</li>
+      <li>Maximum <strong>64 MiB of captured data across all sessions</strong> (older sessions may be removed)</li>
+      <li>Sessions expire <strong>24 hours after creation</strong></li>
     </ul>
     <p>We reserve the right to rate-limit or block access for any use that degrades service quality for other users, at
       our sole discretion and without notice.</p>

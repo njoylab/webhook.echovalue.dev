@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { afterEach, describe, it } from "node:test";
+import { after, afterEach, describe, it } from "node:test";
 import { Hono } from "hono";
 import api from "../routes/api.js";
 import webhook from "../routes/webhook.js";
-import { clearSessions } from "../store.js";
+import { clearSessions, stopCleanup } from "../store.js";
+
+after(() => stopCleanup());
 
 // Build a test app with both routers
 function buildApp() {
@@ -161,4 +163,145 @@ describe("GET /health", () => {
     const body = (await res.json()) as { status: string };
     assert.equal(body.status, "ok");
   });
+});
+
+describe("webhook body limits", () => {
+  afterEach(() => clearSessions());
+
+  for (const [name, body, headers, status] of [
+    ["exactly 1 MiB", "x".repeat(1024 * 1024), {}, 200],
+    ["oversized declared body", "x".repeat(1024 * 1024 + 1), { "content-length": "1048577" }, 413],
+    ["oversized body without length", "x".repeat(1024 * 1024 + 1), {}, 413],
+    ["oversized UTF-8 body", "€".repeat(600000), {}, 413],
+  ] as const) {
+    it(name, async () => {
+      const app = buildApp();
+      const { id } = await (await app.request("/api/sessions", { method: "POST" })).json();
+      const res = await app.request(`/w/${id}`, { method: "POST", body, headers });
+      assert.equal(res.status, status);
+      const session = await (await app.request(`/api/sessions/${id}`)).json();
+      assert.equal(session.requests.length, status === 200 ? 1 : 0);
+    });
+  }
+
+  it("cancels an oversized streaming body before consuming the remaining chunks", async () => {
+    const app = buildApp();
+    const { id } = await (await app.request("/api/sessions", { method: "POST" })).json();
+    let pulls = 0;
+    let cancelled = false;
+    const body = new ReadableStream({
+      pull(controller) {
+        pulls++;
+        if (pulls <= 8) controller.enqueue(new Uint8Array(256 * 1024));
+        else controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const request = new Request(`http://localhost/w/${id}`, {
+      method: "POST",
+      body,
+      duplex: "half",
+    } as RequestInit);
+    const res = await app.request(request);
+    assert.equal(res.status, 413);
+    assert.ok(cancelled);
+    assert.ok(pulls < 8);
+  });
+
+  it("rejects failed reads instead of recording a successful empty webhook", async () => {
+    const app = buildApp();
+    const { id } = await (await app.request("/api/sessions", { method: "POST" })).json();
+    const body = new ReadableStream({
+      start(controller) {
+        controller.error(new Error("disconnected"));
+      },
+    });
+    const res = await app.request(
+      new Request(`http://localhost/w/${id}`, {
+        method: "POST",
+        body,
+        duplex: "half",
+      } as RequestInit),
+    );
+    assert.equal(res.status, 400);
+    const session = await (await app.request(`/api/sessions/${id}`)).json();
+    assert.equal(session.requests.length, 0);
+  });
+});
+
+it("bounds concurrent body reads and releases upload slots after completion", async () => {
+  const app = buildApp();
+  const { id } = await (await app.request("/api/sessions", { method: "POST" })).json();
+  const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const pending = Array.from({ length: 32 }, () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controllers.push(controller);
+      },
+    });
+    return app.request(
+      new Request(`http://localhost/w/${id}`, {
+        method: "POST",
+        body,
+        duplex: "half",
+      } as RequestInit),
+    );
+  });
+  try {
+    const overloaded = await app.request(`/w/${id}`, { method: "POST", body: "extra" });
+    assert.equal(overloaded.status, 503);
+    assert.equal(overloaded.headers.get("Retry-After"), "1");
+  } finally {
+    for (const controller of controllers) controller.close();
+    const responses = await Promise.all(pending);
+    assert.ok(responses.every((res) => res.status === 200));
+  }
+  assert.equal((await app.request(`/w/${id}`, { method: "POST", body: "available" })).status, 200);
+  clearSessions();
+});
+
+it("times out unfinished uploads, discards partial data and releases the slot", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const app = buildApp();
+  const { id } = await (await app.request("/api/sessions", { method: "POST" })).json();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(value) {
+      controller = value;
+      controller.enqueue(new Uint8Array([65]));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const pending = app.request(
+    new Request(`http://localhost/w/${id}`, {
+      method: "POST",
+      body,
+      duplex: "half",
+    } as RequestInit),
+  );
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(29_000);
+    controller.enqueue(new Uint8Array([66]));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(1000);
+    const response = await Promise.race([
+      pending,
+      new Promise<null>((resolve) => setImmediate(() => resolve(null))),
+    ]);
+    assert.equal(response?.status, 408);
+    assert.ok(cancelled);
+    const session = await (await app.request(`/api/sessions/${id}`)).json();
+    assert.equal(session.requests.length, 0);
+    assert.equal((await app.request(`/w/${id}`, { method: "POST", body: "next" })).status, 200);
+  } finally {
+    if (!cancelled) controller.close();
+    await pending;
+    clearSessions();
+  }
 });

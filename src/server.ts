@@ -2,18 +2,22 @@ import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { clientIp } from "./middleware/client-ip.js";
 import { rateLimit, stopRateLimitCleanup } from "./middleware/rate-limit.js";
 import api from "./routes/api.js";
 import pages from "./routes/pages.js";
 import webhook from "./routes/webhook.js";
-import { stopCleanup } from "./store.js";
+import { clearSessions, stopCleanup } from "./store.js";
 
 const app = new Hono();
+const identifyClient = clientIp();
 
 // CORS for API endpoints
 app.use("/api/*", cors());
 
 // Rate limiting for webhook and API endpoints
+app.use("/api/*", identifyClient);
+app.use("/w/*", identifyClient);
 app.use("/api/*", rateLimit());
 app.use("/w/*", rateLimit());
 
@@ -45,6 +49,7 @@ const server = serve({ fetch: app.fetch, port }, () => {
 
 function shutdown() {
   console.log("Shutting down...");
+  clearSessions();
   stopCleanup();
   stopRateLimitCleanup();
   server.close();

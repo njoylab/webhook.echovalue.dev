@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+import { MAX_REQUESTS_PER_SESSION, MAX_SESSION_BYTES, SESSION_TTL_MS } from "../limits.js";
 import {
   addClearListener,
   addListener,
@@ -12,6 +13,11 @@ import {
 import type { CapturedRequest } from "../types.js";
 
 const api = new Hono();
+const MAX_STREAMS = 16;
+const MAX_STREAMS_PER_SESSION = 5;
+const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+const MAX_PENDING_EVENTS = 128;
+let activeStreams = 0;
 
 // Create a new session
 api.post("/api/sessions", (c) => {
@@ -59,80 +65,118 @@ api.get("/api/sessions/:id/stream", (c) => {
     return c.json({ error: "Session not found" }, 404);
   }
 
-  // Disable proxy buffering so SSE events are flushed immediately
-  c.header("Cache-Control", "no-cache, no-transform");
+  // Hono dispatches HEAD through GET handlers; do not allocate an unread stream.
+  if (c.req.method === "HEAD") {
+    return c.body(null, 200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+    });
+  }
+
+  if (activeStreams >= MAX_STREAMS || session.closeListeners.size >= MAX_STREAMS_PER_SESSION) {
+    c.header("Retry-After", "5");
+    return c.json({ error: "Too many live connections. Try again shortly." }, 429);
+  }
+
   c.header("X-Accel-Buffering", "no");
-  c.header("Connection", "keep-alive");
+  activeStreams++;
 
   return streamSSE(c, async (stream) => {
-    // Send existing requests first
-    for (const req of session.requests) {
-      await stream.writeSSE({
-        event: "request",
-        data: JSON.stringify(req),
-        id: req.id,
-      });
-    }
+    c.header("Cache-Control", "no-cache, no-transform");
+    let stopped = false;
+    let wake: (() => void) | undefined;
+    let pendingBytes = 0;
+    const pending: string[] = [];
+    let pingInterval: ReturnType<typeof setInterval> | undefined;
+    let expiryTimer: ReturnType<typeof setTimeout> | undefined;
 
-    // Send a ready event
-    await stream.writeSSE({
-      event: "ready",
-      data: JSON.stringify({ sessionId }),
-    });
-
-    // Force upstream proxies (Cloudflare, Traefik, etc.) to flush the response
-    // by sending a padding comment that exceeds typical buffer thresholds
-    await stream.write(`:${" ".repeat(2048)}\n\n`);
-
-    // Listen for new requests
-    const listener = async (data: CapturedRequest) => {
-      try {
-        await stream.writeSSE({
-          event: "request",
-          data: JSON.stringify(data),
-          id: data.id,
-        });
-      } catch {
-        // Stream closed, listener will be removed on abort
-      }
-    };
-
-    addListener(sessionId, listener);
-
-    const onClear = async () => {
-      try {
-        await stream.writeSSE({
-          event: "cleared",
-          data: JSON.stringify({ sessionId }),
-        });
-      } catch {
-        // Stream closed, listener will be removed on abort
-      }
-    };
-
-    addClearListener(sessionId, onClear);
-
-    // Keep the stream alive with periodic pings
-    const pingInterval = setInterval(async () => {
-      try {
-        await stream.writeSSE({
-          event: "ping",
-          data: JSON.stringify({ time: Date.now() }),
-        });
-      } catch {
-        clearInterval(pingInterval);
-      }
-    }, 30_000);
-
-    // Cleanup on disconnect
-    stream.onAbort(() => {
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      activeStreams--;
       clearInterval(pingInterval);
+      clearTimeout(expiryTimer);
       removeListener(sessionId, listener);
       removeClearListener(sessionId, onClear);
-    });
+      session.closeListeners.delete(close);
+      pending.length = 0;
+      wake?.();
+    };
+    const close = () => stream.abort();
+    const frame = (event: string, data: unknown, id?: string) =>
+      `event: ${event}\ndata: ${JSON.stringify(data)}\n${id ? `id: ${id}\n` : ""}\n`;
+    const enqueue = (message: string) => {
+      if (stopped) return;
+      pendingBytes += Buffer.byteLength(message);
+      if (pendingBytes > MAX_PENDING_BYTES || pending.length >= MAX_PENDING_EVENTS) {
+        close();
+        return;
+      }
+      pending.push(message);
+      wake?.();
+    };
+    const listener = (data: CapturedRequest) => enqueue(frame("request", data, data.id));
+    const onClear = () => enqueue(frame("cleared", { sessionId }));
 
-    // Keep stream open
-    await new Promise(() => {});
+    // Subscribe before any await: requests/clears during replay are queued in order.
+    stream.onAbort(stop);
+    session.closeListeners.add(close);
+    if (!addListener(sessionId, listener) || !addClearListener(sessionId, onClear)) {
+      close();
+      return;
+    }
+    const snapshot = [...session.requests];
+    expiryTimer = setTimeout(
+      () => {
+        getSession(sessionId); // Expire the store entry and all its streams together.
+        close();
+      },
+      Math.max(0, session.createdAt + SESSION_TTL_MS - Date.now()),
+    );
+    pingInterval = setInterval(() => enqueue(frame("ping", { time: Date.now() })), 30_000);
+
+    async function write(message: string) {
+      if (stopped) return;
+      // A client that stops reading must not retain a replay or pending writes forever.
+      const timeout = setTimeout(close, 15_000);
+      try {
+        await stream.write(message);
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    try {
+      // Every connection is a fresh snapshot, also reconciling clears missed offline.
+      await write(
+        frame("reset", {
+          sessionId,
+          maxRequests: MAX_REQUESTS_PER_SESSION,
+          maxBytes: MAX_SESSION_BYTES,
+        }),
+      );
+      for (const req of snapshot) {
+        if (stopped) break;
+        await write(frame("request", req, req.id));
+      }
+      snapshot.length = 0;
+      await write(frame("ready", { sessionId }));
+      await write(`:${" ".repeat(2048)}\n\n`);
+      while (!stopped) {
+        const message = pending.shift();
+        if (message === undefined) {
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+          wake = undefined;
+          continue;
+        }
+        await write(message);
+        pendingBytes -= Buffer.byteLength(message);
+      }
+    } finally {
+      stop();
+    }
   });
 });
 

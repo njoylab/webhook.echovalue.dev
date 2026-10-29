@@ -11,11 +11,9 @@ import {
   stopCleanup,
 } from "../store.js";
 
-describe("store", () => {
-  after(() => {
-    stopCleanup();
-  });
+after(() => stopCleanup());
 
+describe("store", () => {
   afterEach(() => {
     clearSessions();
   });
@@ -259,5 +257,63 @@ describe("store", () => {
       });
       assert.equal(count, 1);
     });
+  });
+});
+
+describe("storage byte budgets", () => {
+  afterEach(() => clearSessions());
+
+  const request = (body: string) => ({
+    method: "POST",
+    headers: {},
+    body,
+    queryParams: {},
+    timestamp: Date.now(),
+    contentType: "text/plain",
+    ip: null,
+    path: "/",
+    size: Buffer.byteLength(body),
+  });
+
+  it("bounds UTF-8 truncation in bytes without splitting a character", () => {
+    const session = createSession();
+    const captured = addRequest(session.id, request("€".repeat(600000)));
+    assert.ok(captured?.body);
+    assert.ok(Buffer.byteLength(captured.body) <= 1024 * 1024);
+    assert.ok(captured.body.endsWith("[truncated]"));
+    assert.ok(!captured.body.includes("�"));
+  });
+
+  it("evicts oldest requests at the session byte budget, including JSON metadata", () => {
+    const session = createSession();
+    const first = addRequest(session.id, request("x".repeat(1024 * 1024)));
+    for (let i = 0; i < 8; i++) addRequest(session.id, request("x".repeat(1024 * 1024)));
+    const stored = session.requests.reduce(
+      (bytes, item) => bytes + Buffer.byteLength(JSON.stringify(item)),
+      0,
+    );
+    assert.ok(stored <= 8 * 1024 * 1024);
+    assert.ok(!session.requests.some((item) => item.id === first?.id));
+    assert.ok(session.requests.length > 0);
+  });
+
+  it("evicts oldest sessions at the global byte budget and releases bytes on clear", async () => {
+    const { clearRequests } = await import("../store.js");
+    const sessions = [];
+    for (let i = 0; i < 65; i++) {
+      const session = createSession();
+      sessions.push(session);
+      addRequest(session.id, request("x".repeat(1024 * 1024)));
+    }
+    assert.equal(getSession(sessions[0].id), undefined);
+    const retained = sessions.filter((session) => getSession(session.id));
+    const stored = retained
+      .flatMap((session) => session.requests)
+      .reduce((bytes, item) => bytes + Buffer.byteLength(JSON.stringify(item)), 0);
+    assert.ok(stored <= 64 * 1024 * 1024);
+    for (const session of retained) clearRequests(session.id);
+    const newSession = createSession();
+    addRequest(newSession.id, request("x".repeat(1024 * 1024)));
+    for (const session of retained) assert.ok(getSession(session.id));
   });
 });

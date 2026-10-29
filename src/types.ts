@@ -15,6 +15,8 @@ export interface Session {
   id: string;
   createdAt: number;
   requests: CapturedRequest[];
+  storedBytes: number;
   listeners: Set<(data: CapturedRequest) => void | Promise<void>>;
   clearListeners: Set<() => void | Promise<void>>;
+  closeListeners: Set<() => void>;
 }

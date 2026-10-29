@@ -28,23 +28,44 @@
     createAndRedirect();
   }
 
+  function showError(title, message, retryUrl) {
+    app.innerHTML = `
+      <div class="landing" role="alert">
+        <h1 style="font-size:2rem">${escapeHtml(title)}</h1>
+        <p>${escapeHtml(message)}</p>
+        <a class="btn" href="${escapeHtml(retryUrl)}">Retry</a>
+      </div>${renderFooter()}`;
+  }
+
+  function responseError(res) {
+    if (res.status === 429 || res.status === 503) {
+      const seconds = Number(res.headers.get("Retry-After"));
+      return seconds > 0
+        ? `Service busy. Try again in ${seconds} seconds.`
+        : "Service busy. Please try again shortly.";
+    }
+    return "The server could not complete the request. Please try again.";
+  }
+
   async function validateAndRender(sessionId) {
     try {
       const res = await fetch(`/api/sessions/${sessionId}`);
       if (res.status === 404) {
-        app.innerHTML = `
-          <div class="landing">
-            <h1 style="font-size:2rem">Session not found</h1>
-            <p style="color:var(--text-secondary)">This session may have expired or never existed. Sessions expire after 24 hours.</p>
-            <a href="/" class="btn" style="display:inline-block;margin-top:1rem;text-decoration:none">Create a new webhook</a>
-          </div>
-          ${renderFooter()}
-        `;
+        showError(
+          "Session not found",
+          "This session has expired or no longer exists. Create a new webhook to continue.",
+          "/",
+        );
         return;
       }
+      if (!res.ok) throw new Error(responseError(res));
       renderInspector(sessionId);
-    } catch {
-      renderInspector(sessionId);
+    } catch (error) {
+      showError(
+        "Unable to load session",
+        error.message || "Check your connection and try again.",
+        path,
+      );
     }
   }
 
@@ -52,10 +73,18 @@
     app.innerHTML = `<div class="landing"><p style="color:var(--text-secondary)">Creating webhook...</p></div>${renderFooter()}`;
     try {
       const res = await fetch("/api/sessions", { method: "POST" });
+      if (!res.ok) throw new Error(responseError(res));
       const data = await res.json();
+      if (typeof data.id !== "string" || !/^[A-Za-z0-9_-]{12}$/.test(data.id)) {
+        throw new Error("The server returned an invalid session. Please try again.");
+      }
       window.location.replace(`/s/${data.id}`);
-    } catch {
-      app.innerHTML = `<div class="landing"><p style="color:var(--text-secondary)">Failed to create session. <a href="/" style="color:var(--accent)">Retry</a></p></div>${renderFooter()}`;
+    } catch (error) {
+      showError(
+        "Unable to create session",
+        error.message || "Check your connection and try again.",
+        "/",
+      );
     }
   }
 
@@ -66,6 +95,11 @@
   let requests = [];
   let selectedId = null;
   let hasReceivedFirstRequest = false;
+  let retainedBytes = 0;
+  let maxRequests = 100;
+  let maxBytes = 8 * 1024 * 1024;
+  const requestSizes = new Map();
+  const encoder = new TextEncoder();
 
   function renderInspector(sessionId) {
     const protocol = window.location.protocol;
@@ -104,6 +138,7 @@
                 <span id="status-text">Connecting...</span>
               </div>
             </div>
+            <p id="action-error" role="alert" hidden></p>
             <div class="request-list-sidebar" id="request-list-sidebar">
               <div class="sidebar-empty" id="sidebar-empty">
                 <div class="sidebar-empty-icon">&#9678;</div>
@@ -180,6 +215,8 @@
 
     function resetInspector() {
       requests = [];
+      retainedBytes = 0;
+      requestSizes.clear();
       selectedId = null;
       hasReceivedFirstRequest = false;
 
@@ -208,48 +245,103 @@
     document.getElementById("clear-btn").addEventListener("click", async () => {
       const btn = document.getElementById("clear-btn");
       btn.disabled = true;
+      const errorEl = document.getElementById("action-error");
+      errorEl.hidden = true;
       try {
         const res = await fetch(`/api/sessions/${sessionId}/requests`, { method: "DELETE" });
-        if (!res.ok) return;
-        resetInspector();
-      } catch {
-        // Keep the list when the server did not clear it.
+        if (!res.ok) throw new Error(responseError(res));
+        // The ordered SSE "cleared" event resets the list. Resetting here as well
+        // could erase a newer request that arrived before the DELETE response.
+      } catch (error) {
+        errorEl.textContent = error.message || "Unable to clear history. Please try again.";
+        errorEl.hidden = false;
       } finally {
         btn.disabled = false;
       }
     });
 
     // SSE connection
-    const eventSource = new EventSource(`/api/sessions/${sessionId}/stream`);
+    let eventSource;
+    let retryTimer;
+    let checking = false;
+    let disposed = false;
+    let readyVersion = 0;
     const statusDot = document.getElementById("status-dot");
     const statusText = document.getElementById("status-text");
 
-    eventSource.addEventListener("ready", () => {
-      statusDot.classList.remove("disconnected");
-      statusText.textContent = "Connected";
-    });
-
-    eventSource.addEventListener("request", (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        addRequest(data);
-      } catch {
-        // skip malformed
-      }
-    });
-
-    eventSource.addEventListener("cleared", () => {
-      resetInspector();
-    });
-
-    eventSource.addEventListener("error", () => {
-      statusDot.classList.add("disconnected");
-      statusText.textContent = "Reconnecting...";
-    });
-
-    eventSource.addEventListener("open", () => {
-      statusDot.classList.remove("disconnected");
-      statusText.textContent = "Listening";
+    function connect() {
+      if (disposed) return;
+      eventSource = new EventSource(`/api/sessions/${sessionId}/stream`);
+      eventSource.addEventListener("reset", (e) => {
+        const limits = JSON.parse(e.data);
+        maxRequests = limits.maxRequests || 100;
+        maxBytes = limits.maxBytes || 8 * 1024 * 1024;
+        resetInspector();
+      });
+      eventSource.addEventListener("ready", () => {
+        readyVersion++;
+        statusDot.classList.remove("disconnected");
+        statusText.textContent = "Connected";
+      });
+      eventSource.addEventListener("request", (e) => {
+        try {
+          addRequest(JSON.parse(e.data));
+        } catch {
+          // skip malformed
+        }
+      });
+      eventSource.addEventListener("cleared", resetInspector);
+      eventSource.addEventListener("error", async () => {
+        statusDot.classList.add("disconnected");
+        statusText.textContent = "Reconnecting...";
+        if (checking || disposed) return;
+        checking = true;
+        const version = readyVersion;
+        let retrySeconds = 5;
+        try {
+          const res = await fetch(`/api/sessions/${sessionId}`);
+          if (disposed || version !== readyVersion) return;
+          if (res.status === 404) {
+            disposed = true;
+            eventSource.close();
+            clearTimeout(retryTimer);
+            showError(
+              "Session not found",
+              "This session has expired or no longer exists. Create a new webhook to continue.",
+              "/",
+            );
+            return;
+          }
+          if (!res.ok) {
+            statusText.textContent = responseError(res);
+            retrySeconds = Math.max(5, Math.min(300, Number(res.headers.get("Retry-After")) || 5));
+          }
+        } catch {
+          if (!disposed && version === readyVersion) {
+            statusText.textContent = "Connection lost. Retrying...";
+          }
+        } finally {
+          checking = false;
+          // EventSource retries transient disconnects itself, but stops after an HTTP error.
+          if (!disposed && eventSource.readyState === EventSource.CLOSED) {
+            clearTimeout(retryTimer);
+            retryTimer = setTimeout(connect, retrySeconds * 1000);
+          }
+        }
+      });
+    }
+    connect();
+    window.addEventListener(
+      "pagehide",
+      () => {
+        disposed = true;
+        clearTimeout(retryTimer);
+        eventSource.close();
+      },
+      { once: true },
+    );
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) window.location.reload();
     });
   }
 
@@ -258,7 +350,19 @@
   // ==========================================
 
   function addRequest(req) {
+    if (requestSizes.has(req.id)) return;
+    const bytes = encoder.encode(JSON.stringify(req)).byteLength;
+    if (bytes > maxBytes) return;
     requests.push(req);
+    requestSizes.set(req.id, bytes);
+    retainedBytes += bytes;
+    while (requests.length > maxRequests || retainedBytes > maxBytes) {
+      const oldest = requests.shift();
+      retainedBytes -= requestSizes.get(oldest.id);
+      requestSizes.delete(oldest.id);
+      document.querySelector(`.sidebar-entry[data-id="${CSS.escape(oldest.id)}"]`)?.remove();
+      if (selectedId === oldest.id) selectedId = null;
+    }
 
     // Remove sidebar empty state
     const emptyState = document.getElementById("sidebar-empty");
@@ -286,7 +390,7 @@
 
     // Auto-select if nothing is selected
     if (selectedId === null) {
-      selectRequest(req.id);
+      selectRequest(requests[0].id);
     }
   }
 
@@ -446,11 +550,11 @@
           </div>
           <div class="info-card">
             <strong>Data retention</strong>
-            <p>Sessions and all captured requests are stored in memory only. Data is automatically deleted after <strong>24 hours</strong>. We store no data on disk and run no database.</p>
+            <p>Sessions and all captured requests are stored in memory only. Sessions expire <strong>24 hours after creation</strong>, and may be removed earlier when storage is full or the service restarts. We store no data on disk and run no database.</p>
           </div>
           <div class="info-card">
             <strong>Request limits</strong>
-            <p>Up to <strong>100 requests</strong> are stored per session. Request bodies are capped at <strong>1 MB</strong>. Older requests are discarded once the limit is reached.</p>
+            <p>Up to <strong>100 requests</strong> are stored per session. Bodies above <strong>1 MiB</strong> are rejected. Each session retains up to <strong>8 MiB</strong> of captured data. Older requests are discarded when either storage limit is reached.</p>
           </div>
           <div class="info-card">
             <strong>Fair usage</strong>
