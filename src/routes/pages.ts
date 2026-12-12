@@ -22,6 +22,21 @@ try {
   termsHtml = "<h1>terms.html not found</h1>";
 }
 
+pages.get("/robots.txt", (c) =>
+  c.text(
+    "User-agent: *\nDisallow: /api/\nDisallow: /w/\n\nSitemap: https://webhook.echovalue.dev/sitemap.xml\n",
+  ),
+);
+
+pages.get("/sitemap.xml", (c) => {
+  c.header("Content-Type", "application/xml; charset=utf-8");
+  return c.body(`<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://webhook.echovalue.dev/</loc></url>
+  <url><loc>https://webhook.echovalue.dev/terms</loc></url>
+</urlset>`);
+});
+
 // Landing page
 pages.get("/", (c) => {
   return c.html(indexHtml);
@@ -29,6 +44,7 @@ pages.get("/", (c) => {
 
 // Inspector page (same HTML, client-side routing)
 pages.get("/s/:id", (c) => {
+  c.header("X-Robots-Tag", "noindex, nofollow");
   const session = getSession(c.req.param("id"));
   if (!session) {
     return c.html(indexHtml); // Let client handle 404
