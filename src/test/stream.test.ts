@@ -167,3 +167,41 @@ it("HEAD probes do not consume live-stream slots", async () => {
   const stream = await openStream(id);
   assert.equal((await stream.event())?.event, "reset");
 });
+
+it("broadcasts settings, captures before delay and keeps in-flight replies stable", {
+  timeout: 3000,
+}, async () => {
+  const session = createSession();
+  const path = `/api/sessions/${session.id}/response`;
+  const stream = await openStream(session.id);
+  assert.equal((await stream.event())?.data.response.status, 200);
+  await stream.event();
+  await app.request(path, {
+    method: "PUT",
+    body: JSON.stringify({ status: 429, delayMs: 150, body: "retry later" }),
+  });
+  const settings = await stream.event();
+  assert.equal(settings?.event, "response");
+  assert.equal(settings?.data.status, 429);
+  const started = performance.now();
+  let finished = false;
+  const pending = Promise.resolve(
+    app.request(`/w/${session.id}`, { method: "POST", body: "work" }),
+  ).then((res) => {
+    finished = true;
+    return res;
+  });
+  const event = await stream.event();
+  assert.equal(event?.event, "request");
+  assert.equal(event?.data.responseDelayMs, 150);
+  assert.equal(finished, false);
+  await app.request(path, { method: "DELETE" });
+  assert.equal((await stream.event())?.data.status, 200);
+  const reply = await pending;
+  assert.ok(performance.now() - started >= 140);
+  assert.equal(reply.status, 429);
+  assert.equal(await reply.text(), "retry later");
+  assert.equal(session.delayedResponses, 0);
+  await stream.reader.cancel();
+  assert.equal(session.responseListeners.size, 0);
+});

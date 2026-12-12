@@ -11,6 +11,16 @@ export interface CapturedRequest {
   ip: string | null;
   path: string;
   size: number;
+  responseStatus?: number;
+  responseDelayMs?: number;
+}
+
+export interface WebhookResponse {
+  status: number;
+  delayMs: number;
+  body: string;
+  contentType: "application/json" | "text/plain";
+  revision: number;
 }
 
 export interface Session {
@@ -18,6 +28,9 @@ export interface Session {
   createdAt: number;
   requests: CapturedRequest[];
   storedBytes: number;
+  response: WebhookResponse;
+  delayedResponses: number;
+  responseListeners: Set<(response: WebhookResponse) => void>;
   listeners: Set<(data: CapturedRequest) => void | Promise<void>>;
   clearListeners: Set<() => void | Promise<void>>;
   closeListeners: Set<() => void>;

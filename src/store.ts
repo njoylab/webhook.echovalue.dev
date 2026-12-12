@@ -6,7 +6,15 @@ import {
   MAX_STORE_BYTES,
   SESSION_TTL_MS,
 } from "./limits.js";
-import type { CapturedRequest, Session } from "./types.js";
+import type { CapturedRequest, Session, WebhookResponse } from "./types.js";
+
+export const DEFAULT_RESPONSE: WebhookResponse = Object.freeze({
+  status: 200,
+  delayMs: 0,
+  body: JSON.stringify({ status: "ok", message: "Webhook received" }),
+  contentType: "application/json",
+  revision: 0,
+});
 
 export const MAX_SESSIONS = 10_000;
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
@@ -24,6 +32,7 @@ function deleteSession(session: Session): void {
   session.closeListeners.clear();
   session.listeners.clear();
   session.clearListeners.clear();
+  session.responseListeners.clear();
 }
 
 // Cleanup expired sessions periodically
@@ -59,12 +68,21 @@ export function createSession(): Session {
     createdAt: Date.now(),
     requests: [],
     storedBytes: 0,
+    response: DEFAULT_RESPONSE,
+    delayedResponses: 0,
+    responseListeners: new Set(),
     listeners: new Set(),
     clearListeners: new Set(),
     closeListeners: new Set(),
   };
   sessions.set(id, session);
   return session;
+}
+
+export function setResponse(session: Session, settings: Omit<WebhookResponse, "revision">) {
+  session.response = { ...settings, revision: session.response.revision + 1 };
+  for (const listener of [...session.responseListeners]) listener(session.response);
+  return session.response;
 }
 
 export function getSession(id: string): Session | undefined {

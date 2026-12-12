@@ -6,6 +6,7 @@ Instant webhook testing. Get a unique URL, send requests, see them in real-time.
 
 - **Unique webhook URLs** — each session gets an auto-generated URL (`/w/{id}`)
 - **Real-time updates** — requests appear instantly via Server-Sent Events (SSE)
+- **Custom responses** — use **Response** next to the connection status to set an HTTP status, delay and reply body for the session
 - **All HTTP methods** — GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS
 - **Full request capture** — method, headers, body, query params, IP, timestamp
 - **Raw and formatted JSON** — switch views without rounding large numbers or dropping duplicate keys
@@ -70,7 +71,7 @@ Creates a new webhook session.
 
 Returns session metadata and all captured requests. Use `HEAD` to check existence
 without serializing the history. Send the previous `ETag` as `If-None-Match` to
-receive `304` while the history is unchanged.
+receive `304` while the history and response settings are unchanged.
 
 `queryEntries` contains ordered key/value pairs including repeated parameters.
 `queryParams` keeps the last value for each key for compatibility. UTF-8 bodies
@@ -83,6 +84,13 @@ bytes, `bodyEncoding` is `"base64"` and `body` contains the encoded bytes.
 {
   "id": "r7-KFkXL3CDX",
   "createdAt": 1774010492479,
+  "response": {
+    "status": 200,
+    "delayMs": 0,
+    "body": "{\"status\":\"ok\",\"message\":\"Webhook received\"}",
+    "contentType": "application/json",
+    "revision": 0
+  },
   "requests": [
     {
       "id": "vnCXB53U",
@@ -95,7 +103,9 @@ bytes, `bodyEncoding` is `"base64"` and `body` contains the encoded bytes.
       "contentType": "application/json",
       "ip": "1.2.3.4",
       "path": "/w/r7-KFkXL3CDX",
-      "size": 18
+      "size": 18,
+      "responseStatus": 200,
+      "responseDelayMs": 0
     }
   ]
 }
@@ -106,9 +116,10 @@ bytes, `bodyEncoding` is `"base64"` and `body` contains the encoded bytes.
 SSE stream that pushes new requests in real-time.
 
 **Events:**
-- `reset` — replace local history before replay; includes `maxRequests` and `maxBytes`
+- `reset` — replace local history before replay; includes `maxRequests`, `maxBytes` and current `response`
 - `ready` — initial history replay is complete
 - `request` — new request captured (same shape as above)
+- `response` — current response settings after an update or reset
 - `cleared` — remove local history after a successful clear
 - `ping` — keepalive every 30 seconds
 
@@ -123,9 +134,35 @@ it displays the latest available snapshot and retries live updates after 15 seco
 
 Clears captured requests and broadcasts `cleared` to connected clients.
 
+### `GET`, `PUT`, `DELETE /api/sessions/:id/response`
+
+Read, replace or restore the session's response. Anyone with the webhook URL can
+change it. **Clear** only removes history. **Restore defaults** only resets the
+response. Settings expire with the session.
+
+To simulate a temporary failure, send a JSON document with all three fields.
+
+```sh
+curl -X PUT http://localhost:3000/api/sessions/r7-KFkXL3CDX/response \
+  -H 'Content-Type: application/json' \
+  -d '{"status":503,"delayMs":600,"body":"{\"retry\":true}"}'
+```
+
+Use an integer status from 200 to 599 and an integer delay from 0 to 30000 ms.
+The body must be a string of up to 4096 UTF-8 bytes. Valid JSON is returned
+verbatim as `application/json`, other content as `text/plain`. Use an empty
+string for 204, 205 and 304. HEAD never sends a body.
+
+All three operations return the current settings, including the detected
+`contentType` and session-local `revision`. Invalid settings return 400, oversized
+settings return 413. Neither changes the previous settings.
+
 ### `ANY /w/:id`
 
-The webhook endpoint. Accepts any HTTP method. Returns `200 OK` immediately.
+Accepts any HTTP method. By default it returns `200 OK` immediately. Accepted
+requests appear in the inspector before any configured delay. Each record shows
+the status and delay chosen at capture time, even if the client disconnects.
+Later edits only affect subsequent captures. Upload and rate limits still apply.
 
 **Response:**
 ```json
@@ -153,6 +190,8 @@ Health check endpoint for load balancers and container orchestrators.
 | Total stored request data | 64 MiB; oldest other sessions evicted |
 | Concurrent body reads | 32; excess uploads return 503 with Retry-After |
 | Body read timeout | 30 seconds total; unfinished uploads return 408 without being stored |
+| Response settings | 4 KiB reply body per session, 32 KiB maximum PUT document |
+| Delayed responses | 30 seconds maximum, 10 pending per session and 64 total. Excess requests return 503 with Retry-After before capture |
 | Rate-limit client counters | 10,000; new clients receive 503 at capacity until counters expire |
 | SSE connections | 64 total, 5 per session |
 | Shared SSE replay and queue budget | 64 MiB total, counting each active replay separately |

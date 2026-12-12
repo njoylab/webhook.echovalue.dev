@@ -416,6 +416,107 @@ a:hover {
   animation: none;
 }
 
+#edit-response {
+  margin-left: auto;
+  white-space: nowrap;
+  font-size: 0.72rem;
+  padding: 0.25rem 0.5rem;
+}
+
+#response-summary {
+  color: var(--text);
+}
+
+#response-editor {
+  color-scheme: dark;
+  width: min(28rem, calc(100% - 2rem));
+  margin: auto;
+  padding: clamp(1rem, 5vw, 1.5rem);
+  color: var(--text);
+  background: var(--bg-card);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius-lg);
+}
+
+#response-editor::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+#response-fields {
+  min-width: 0;
+  border: none;
+}
+
+#response-editor h2 {
+  font-size: 1.15rem;
+}
+
+#response-editor p {
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+}
+
+.response-inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 1.25rem 0 1rem;
+}
+
+#response-editor label {
+  display: block;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+#response-editor label span {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+#response-editor :is(input, textarea) {
+  display: block;
+  width: 100%;
+  margin: 0.35rem 0;
+  padding: 0.55rem 0.7rem;
+  background: var(--bg);
+  color: var(--text);
+  font: 0.9rem / 1.5 var(--font-mono);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hover);
+  outline-color: var(--accent);
+  resize: vertical;
+}
+
+#response-body:disabled {
+  opacity: 0.5;
+}
+
+#response-editor #response-error,
+#response-fields:has(#response-save:disabled):enabled #response-hint {
+  color: #ff827c;
+}
+
+.response-actions {
+  margin-top: 1.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+#response-reset {
+  padding-inline: 0;
+  margin-right: auto;
+  border-color: transparent;
+}
+
+#response-save {
+  background: var(--accent-hover);
+  color: #001326;
+  font-weight: 600;
+}
+
 /* Request list in sidebar */
 .request-list-sidebar {
   flex: 1;

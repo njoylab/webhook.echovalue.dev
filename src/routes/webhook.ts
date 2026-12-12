@@ -1,13 +1,12 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { Hono } from "hono";
 import { MAX_BODY_BYTES } from "../limits.js";
 import { getClientIp } from "../middleware/client-ip.js";
+import { readBody } from "../read-body.js";
 import { addRequest, getSession } from "../store.js";
 
-const MAX_BODY_READS = 32;
-const BODY_READ_TIMEOUT_MS = 30_000;
-let activeBodyReads = 0;
-
 const webhook = new Hono();
+let activeDelays = 0;
 
 webhook.all("/w/:id", async (c) => {
   const id = c.req.param("id");
@@ -29,67 +28,35 @@ webhook.all("/w/:id", async (c) => {
   // Keep the last-value map for API clients, and preserve order and duplicates separately.
   const queryParams = Object.fromEntries(queryEntries);
 
-  // Check Content-Length header first to reject oversized bodies early
-  const contentLength = c.req.header("content-length");
-  if (contentLength && Number(contentLength) > MAX_BODY_BYTES) {
-    void c.req.raw.body?.cancel().catch(() => {});
-    return c.json({ error: "Body too large. Maximum size is 1 MB." }, 413);
-  }
-
+  const payload = await readBody(c, MAX_BODY_BYTES, "Body too large. Maximum size is 1 MB.");
+  if (payload && !(payload instanceof Uint8Array)) return payload;
   let body: string | null = null;
   let bodyEncoding: "base64" | undefined;
-  let size = 0;
-  if (c.req.raw.body && c.req.method !== "GET" && c.req.method !== "HEAD") {
-    if (activeBodyReads >= MAX_BODY_READS) {
-      void c.req.raw.body.cancel().catch(() => {});
-      c.header("Retry-After", "1");
-      return c.json({ error: "Too many uploads. Try again shortly." }, 503);
+  const size = payload?.byteLength ?? 0;
+  if (payload) {
+    const mediaType = headers["content-type"]?.split(";")[0].trim().toLowerCase();
+    if (mediaType !== "application/octet-stream" && !payload.includes(0)) {
+      try {
+        body = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(payload);
+      } catch {
+        // Invalid UTF-8 must round-trip without replacement characters.
+      }
     }
-    activeBodyReads++;
-    const reader = c.req.raw.body.getReader();
-    let timedOut = false;
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      void reader.cancel().catch(() => {});
-    }, BODY_READ_TIMEOUT_MS);
-    try {
-      const bytes = new Uint8Array(MAX_BODY_BYTES);
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > MAX_BODY_BYTES) {
-          void reader.cancel().catch(() => {});
-          return c.json({ error: "Body too large. Maximum size is 1 MB." }, 413);
-        }
-        bytes.set(value, size - value.byteLength);
-      }
-      if (timedOut) return c.json({ error: "Request body timed out." }, 408);
-      const payload = bytes.subarray(0, size);
-      const mediaType = headers["content-type"]?.split(";")[0].trim().toLowerCase();
-      if (mediaType !== "application/octet-stream" && !payload.includes(0)) {
-        try {
-          body = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(payload);
-        } catch {
-          // Invalid UTF-8 must round-trip without replacement characters.
-        }
-      }
-      if (body === null) {
-        body = Buffer.from(payload).toString("base64");
-        bodyEncoding = "base64";
-      }
-    } catch {
-      return c.json({ error: "Unable to read request body." }, 400);
-    } finally {
-      clearTimeout(timeout);
-      reader.releaseLock();
-      activeBodyReads--;
+    if (body === null) {
+      body = Buffer.from(payload).toString("base64");
+      bodyEncoding = "base64";
     }
   }
 
   const contentType = headers["content-type"] || null;
   const ip = getClientIp(c);
 
+  // Freeze the reply at capture time, before notifying the inspector.
+  const { status, delayMs, body: reply, contentType: replyType } = session.response;
+  if (delayMs && (activeDelays >= 64 || session.delayedResponses >= 10)) {
+    c.header("Retry-After", "1");
+    return c.json({ error: "Too many delayed responses. Try again shortly." }, 503);
+  }
   const captured = addRequest(id, {
     method: c.req.method,
     headers,
@@ -102,6 +69,8 @@ webhook.all("/w/:id", async (c) => {
     ip,
     path: url.pathname + url.search,
     size,
+    responseStatus: status,
+    responseDelayMs: delayMs,
   });
 
   if (!captured) {
@@ -110,7 +79,32 @@ webhook.all("/w/:id", async (c) => {
       : c.json({ error: "Session not found" }, 404);
   }
 
-  return c.json({ status: "ok", message: "Webhook received" });
+  if (delayMs) {
+    activeDelays++;
+    session.delayedResponses++;
+    try {
+      await sleep(delayMs, undefined, { signal: c.req.raw.signal });
+    } catch (error) {
+      if (!c.req.raw.signal.aborted) throw error;
+      return c.body(null, 204);
+    } finally {
+      activeDelays--;
+      session.delayedResponses--;
+    }
+  }
+
+  const noBody = [204, 205, 304].includes(status);
+  return new Response(noBody || c.req.method === "HEAD" ? null : reply, {
+    status,
+    headers: {
+      ...(!noBody && {
+        "Content-Type": replyType === "text/plain" ? "text/plain; charset=UTF-8" : replyType,
+      }),
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+    },
+  });
 });
 
 export default webhook;

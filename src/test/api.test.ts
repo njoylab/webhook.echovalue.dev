@@ -370,3 +370,142 @@ it("round-trips binary uploads up to 1 MiB and retains UTF-8 BOMs", async () => 
   }
   clearSessions();
 });
+
+describe("session response settings", () => {
+  const app = buildApp();
+  afterEach(() => clearSessions());
+  async function create() {
+    const { id } = await (await app.request("/api/sessions", { method: "POST" })).json();
+    const path = `/api/sessions/${id}`;
+    const settings = `${path}/response`;
+    const put = (value: unknown) =>
+      app.request(settings, { method: "PUT", body: JSON.stringify(value) });
+    return { path, settings, put, hook: `/w/${id}` };
+  }
+
+  it("isolates sessions, retains settings on clear, and restores the default without losing history", async () => {
+    const { path, settings, put, hook } = await create();
+    const other = await create();
+    const before = await app.request(path);
+    const body = '{"id":9007199254740993, "retry":true}';
+    const custom = { status: 503, delayMs: 0, body };
+    const saved = await put(custom);
+    assert.deepEqual(await saved.json(), {
+      ...custom,
+      contentType: "application/json",
+      revision: 1,
+    });
+    const snapshot = await app.request(path, {
+      headers: { "if-none-match": before.headers.get("etag") ?? "" },
+    });
+    assert.equal(snapshot.status, 200);
+    assert.deepEqual((await snapshot.json()).response, await (await app.request(settings)).json());
+    await app.request(`${path}/requests`, { method: "DELETE" });
+    const reply = await app.request(hook, { method: "POST", body: "test" });
+    assert.equal(reply.status, 503);
+    assert.equal(reply.headers.get("content-type"), "application/json");
+    assert.equal(reply.headers.get("cache-control"), "no-store");
+    assert.equal(await reply.text(), body);
+    assert.equal((await app.request(other.hook)).status, 200);
+    const restored = await app.request(settings, { method: "DELETE" });
+    assert.equal((await restored.json()).status, 200);
+    const history = (await (await app.request(path)).json()).requests;
+    assert.equal(history.length, 1);
+    assert.equal(history[0].responseStatus, 503);
+    const normal = await app.request(hook);
+    assert.equal(normal.status, 200);
+    assert.deepEqual(await normal.json(), { status: "ok", message: "Webhook received" });
+  });
+
+  it("serves arbitrary text as inert text and respects bodyless methods and statuses", async () => {
+    const { put, hook } = await create();
+    const body = "<b>Example</b>";
+    await put({ status: 202, body, delayMs: 0 });
+    const reply = await app.request(hook);
+    assert.equal(reply.headers.get("content-type"), "text/plain; charset=UTF-8");
+    assert.equal(reply.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(await reply.text(), body);
+    const head = await app.request(hook, { method: "HEAD" });
+    assert.equal(head.status, 202);
+    assert.equal(head.body, null);
+    for (const status of [204, 205, 304]) {
+      assert.equal((await put({ status, body, delayMs: 0 })).status, 400);
+      assert.equal((await put({ status, body: "", delayMs: 0 })).status, 200);
+      const empty = await app.request(hook);
+      assert.equal(empty.status, status);
+      assert.equal(empty.body, null);
+      assert.equal(empty.headers.has("content-type"), false);
+    }
+  });
+
+  it("rejects malformed, oversized and out-of-range settings without mutating state", async () => {
+    const { put, settings } = await create();
+    const initial = { status: 599, delayMs: 30000, body: "é".repeat(2048) };
+    assert.equal((await put(initial)).status, 200);
+    for (const invalid of [
+      { status: 199 },
+      { status: 600 },
+      { status: 200.1 },
+      { status: "202" },
+      { delayMs: 30001 },
+      { delayMs: -1 },
+      { delayMs: 1.5 },
+      { body: null },
+    ]) {
+      assert.equal((await put({ ...initial, ...invalid })).status, 400);
+    }
+    assert.equal((await put({ ...initial, body: `${initial.body}!` })).status, 413);
+    assert.equal(
+      (await app.request(settings, { method: "PUT", body: " ".repeat(32769) })).status,
+      413,
+    );
+    assert.equal((await app.request(settings, { method: "PUT", body: "{" })).status, 400);
+    assert.equal((await (await app.request(settings)).json()).revision, 1);
+    for (const method of ["GET", "PUT", "DELETE"])
+      assert.equal((await app.request("/api/sessions/missing/response", { method })).status, 404);
+  });
+
+  it("limits delayed replies across sessions while keeping immediate replies available", {
+    timeout: 2000,
+  }, async () => {
+    const sessions = await Promise.all(Array.from({ length: 7 }, create));
+    for (const { put } of sessions) await put({ status: 200, body: "", delayMs: 30000 });
+    const controllers = Array.from({ length: 64 }, () => new AbortController());
+    const pending = controllers.map(({ signal }, i) =>
+      app.request(sessions[i % 7].hook, { signal }),
+    );
+    try {
+      const { hook, path } = sessions[6];
+      assert.equal((await app.request(hook)).status, 503);
+      assert.equal((await (await app.request(path)).json()).requests.length, 9);
+      assert.equal((await app.request((await create()).hook)).status, 200);
+    } finally {
+      for (const controller of controllers) controller.abort();
+      await Promise.all(pending);
+    }
+  });
+
+  it("bounds delayed responses and releases slots on client cancellation", {
+    timeout: 2000,
+  }, async () => {
+    const { put, hook } = await create();
+    await put({ status: 202, body: "wait", delayMs: 30000 });
+    const controllers = Array.from({ length: 11 }, () => new AbortController());
+    const send = (i: number) => app.request(hook, { signal: controllers[i].signal });
+    const pending = controllers.slice(0, 10).map((_, i) => send(i));
+    try {
+      const busy = await app.request(hook);
+      assert.equal(busy.status, 503);
+      assert.equal(busy.headers.get("retry-after"), "1");
+      controllers[0].abort();
+      await pending[0];
+      const next = send(10);
+      await new Promise((resolve) => setImmediate(resolve));
+      controllers[10].abort();
+      assert.equal((await next).status, 204);
+    } finally {
+      for (const controller of controllers) controller.abort();
+      await Promise.all(pending);
+    }
+  });
+});

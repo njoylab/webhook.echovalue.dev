@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("../../public/app.js", import.meta.url), "utf8");
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
-type Handler = (event?: { data: string }) => unknown;
+type Handler = (event?: { data: string } | { preventDefault(): void }) => unknown;
 
 // Small DOM/transport boundary; the unmodified browser script owns rendering and state.
 class Element {
@@ -15,6 +15,13 @@ class Element {
   textContent: string | number = "";
   hidden = false;
   disabled = false;
+  open = false;
+  showModal() {
+    this.open = true;
+  }
+  close() {
+    this.open = false;
+  }
   value = "";
   selected = false;
   select() {
@@ -394,4 +401,57 @@ it("offers manual copy for bodyless GET when clipboard is missing or denied", as
     assert.match(fallback.value, /--request 'GET'/);
     assert.doesNotMatch(fallback.value, /--data/);
   }
+});
+
+it("edits response settings without overwriting a draft and handles validation and reset", async () => {
+  const initial = { status: 200, delayMs: 0, body: "{}", revision: 0 };
+  const calls: RequestInit[] = [];
+  const page = browser("/s/example12345", async (url, options) => {
+    if (options?.method === "HEAD") return new Response(null);
+    if (url !== "/api/sessions/example12345/response" || !options)
+      throw new Error("Wrong endpoint");
+    calls.push(options);
+    if (options.method === "DELETE") return Response.json({ ...initial, revision: 3 });
+    if (calls.length === 1) return Response.json({}, { status: 429 });
+    return Response.json({ ...JSON.parse(String(options.body)), revision: 2 });
+  });
+  await flush();
+  const stream = page.connections[0];
+  const click = (id: string) => page.get(id).handlers.get("click")?.();
+  const submit = () => page.get("response-form").handlers.get("submit")?.({ preventDefault() {} });
+  const editor = page.get("response-editor");
+  const code = page.get("response-status");
+  const body = page.get("response-body");
+  stream.emit("reset", { response: initial });
+  click("edit-response");
+  assert.ok(editor.open);
+  assert.equal(code.value, "200");
+  assert.equal(body.value, "{}");
+  body.value = "é".repeat(2050);
+  body.handlers.get("input")?.();
+  assert.ok(page.get("response-save").disabled);
+  code.value = "204";
+  code.handlers.get("input")?.();
+  assert.ok(body.disabled);
+  assert.equal(page.get("response-save").disabled, false);
+  code.value = "503";
+  code.handlers.get("input")?.();
+  body.value = "retry";
+  body.handlers.get("input")?.();
+  page.get("response-delay").value = "500";
+  stream.emit("response", { ...initial, status: 201, revision: 1 });
+  assert.equal(body.value, "retry");
+  await submit();
+  assert.ok(editor.open);
+  assert.equal(page.get("response-error").hidden, false);
+  await submit();
+  assert.equal(calls[1].method, "PUT");
+  assert.deepEqual(JSON.parse(String(calls[1].body)), { status: 503, delayMs: 500, body: "retry" });
+  assert.equal(editor.open, false);
+  stream.emit("response", initial);
+  assert.equal(page.get("response-summary").textContent, "503 · 500 ms");
+  click("edit-response");
+  await click("response-reset");
+  assert.equal(calls[2].method, "DELETE");
+  assert.equal(page.get("response-summary").textContent, "200");
 });

@@ -101,6 +101,102 @@
   const requestSizes = new Map();
   const encoder = new TextEncoder();
 
+  function bindResponseEditor(sessionId) {
+    const dialog = document.getElementById("response-editor");
+    const button = document.getElementById("edit-response");
+    const summary = document.getElementById("response-summary");
+    const form = document.getElementById("response-form");
+    const status = document.getElementById("response-status");
+    const delay = document.getElementById("response-delay");
+    const body = document.getElementById("response-body");
+    const hint = document.getElementById("response-hint");
+    const error = document.getElementById("response-error");
+    const fields = document.getElementById("response-fields");
+    const save = document.getElementById("response-save");
+    let current;
+
+    function update(settings) {
+      if (!settings || settings.revision < current?.revision) return;
+      current = settings;
+      button.disabled = false;
+      summary.textContent = settings.delayMs
+        ? `${settings.status} · ${settings.delayMs} ms`
+        : String(settings.status);
+    }
+
+    function preview() {
+      body.disabled = [204, 205, 304].includes(Number(status.value));
+      const bytes = body.disabled ? 0 : encoder.encode(body.value).length;
+      save.disabled = bytes > 4096;
+      if (body.disabled) {
+        hint.textContent = "This status sends no body.";
+        return;
+      }
+      let format = "Plain text";
+      try {
+        JSON.parse(body.value);
+        format = "JSON";
+      } catch {
+        // The server also returns non-JSON input as plain text.
+      }
+      hint.textContent = `${format} · ${bytes} / 4096 bytes`;
+    }
+
+    button.addEventListener("click", () => {
+      status.value = String(current.status);
+      delay.value = String(current.delayMs);
+      body.value = current.body;
+      error.hidden = true;
+      preview();
+      dialog.showModal();
+    });
+    status.addEventListener("input", preview);
+    body.addEventListener("input", preview);
+    document.getElementById("response-cancel").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("cancel", (event) => {
+      if (fields.disabled) event.preventDefault();
+    });
+    async function apply(reset) {
+      if (fields.disabled) return;
+      error.hidden = true;
+      const settings = {
+        status: Number(status.value),
+        delayMs: Number(delay.value),
+        body: body.disabled ? "" : body.value,
+      };
+      fields.disabled = true;
+      try {
+        const res = await fetch(
+          `/api/sessions/${sessionId}/response`,
+          reset
+            ? { method: "DELETE" }
+            : {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(settings),
+              },
+        );
+        if (!res.ok) {
+          if (res.status === 400 || res.status === 413) throw new Error((await res.json()).error);
+          throw new Error(responseError(res));
+        }
+        update(await res.json());
+        dialog.close();
+      } catch (reason) {
+        error.textContent = reason.message || "Unable to update the response. Try again.";
+        error.hidden = false;
+      } finally {
+        fields.disabled = false;
+      }
+    }
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      return apply(false);
+    });
+    document.getElementById("response-reset").addEventListener("click", () => apply(true));
+    return update;
+  }
+
   function renderInspector(sessionId) {
     const protocol = window.location.protocol;
     const host = window.location.host;
@@ -136,6 +232,10 @@
               <div class="sidebar-status">
                 <span class="status-dot" id="status-dot"></span>
                 <span id="status-text">Connecting...</span>
+                <button class="btn-new-session" type="button" id="edit-response" aria-haspopup="dialog" disabled>
+                  Response <strong id="response-summary">…</strong>
+                  <svg width="12" height="12" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 16 16 4l4 4L8 20H4zM13 7l4 4"/></svg>
+                </button>
               </div>
             </div>
             <p id="action-error" role="alert" hidden></p>
@@ -170,6 +270,38 @@
             </div>
           </div>
         </div>
+        <dialog id="response-editor" aria-labelledby="response-title">
+          <form id="response-form">
+            <fieldset id="response-fields">
+              <h2 id="response-title">Webhook response</h2>
+              <p>Applies to new requests. Anyone with the URL can change it.</p>
+              <div class="response-inputs">
+                <label>HTTP status <span>200–599</span>
+                  <input id="response-status" type="number" min="200" max="599" required inputmode="numeric" list="status-options" autofocus>
+                  <datalist id="status-options">
+                    <option value="200">OK</option><option value="201">Created</option><option value="202">Accepted</option>
+                    <option value="204">No Content</option><option value="400">Bad Request</option><option value="401">Unauthorized</option>
+                    <option value="404">Not Found</option><option value="429">Too Many Requests</option>
+                    <option value="500">Internal Server Error</option><option value="503">Service Unavailable</option>
+                  </datalist>
+                </label>
+                <label>Delay (ms) <span>0–30000</span>
+                  <input id="response-delay" type="number" min="0" max="30000" required inputmode="numeric">
+                </label>
+              </div>
+              <label>Response body
+                <textarea id="response-body" aria-describedby="response-hint" rows="5" spellcheck="false" placeholder="JSON or plain text"></textarea>
+              </label>
+              <p id="response-hint"></p>
+              <p id="response-error" role="alert" hidden></p>
+              <div class="response-actions">
+                <button type="button" id="response-reset" class="btn-new-session">Restore defaults</button>
+                <button type="button" id="response-cancel" class="btn-new-session">Cancel</button>
+                <button type="submit" id="response-save" class="btn-new-session">Save</button>
+              </div>
+            </fieldset>
+          </form>
+        </dialog>
         ${renderFooter()}
       </div>
     `;
@@ -177,6 +309,7 @@
     // Reset state
     requests = [];
     selectedId = null;
+    const updateResponse = bindResponseEditor(sessionId);
 
     // Copy URL button
     document.getElementById("copy-btn").addEventListener("click", () => {
@@ -282,8 +415,10 @@
         const limits = JSON.parse(e.data);
         maxRequests = limits.maxRequests || 100;
         maxBytes = limits.maxBytes || 8 * 1024 * 1024;
+        updateResponse(limits.response);
         resetInspector();
       });
+      eventSource.addEventListener("response", (e) => updateResponse(JSON.parse(e.data)));
       eventSource.addEventListener("ready", () => {
         version++;
         statusDot.classList.remove("disconnected");
@@ -327,8 +462,9 @@
             retrySeconds = Math.max(5, Math.min(300, Number(res.headers.get("Retry-After")) || 5));
           } else if (closed) {
             if (res.status !== 304) {
-              const { requests: history } = await res.json();
+              const { requests: history, response } = await res.json();
               if (disposed || checkVersion !== version) return;
+              updateResponse(response);
               const previous = selectedId;
               resetInspector();
               for (const req of history) addRequest(req);
@@ -650,6 +786,7 @@
             title="Includes request headers and body. Review before sharing.">Copy as cURL</button>
         </div>
         <div class="detail-ip">${escapeHtml(req.path || "/")}${req.ip ? ` &middot; ${escapeHtml(req.ip)}` : ""}</div>
+        ${req.responseStatus ? `<div class="detail-ip">Response · HTTP ${req.responseStatus} · ${req.responseDelayMs} ms delay</div>` : ""}
         <textarea id="curl-fallback" class="code-block" aria-label="cURL command for manual copying" rows="4" readonly hidden></textarea>
       </div>
       <div class="detail-section">

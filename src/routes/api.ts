@@ -1,16 +1,19 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { MAX_REQUESTS_PER_SESSION, MAX_SESSION_BYTES, SESSION_TTL_MS } from "../limits.js";
+import { readBody } from "../read-body.js";
 import {
   addClearListener,
   addListener,
   clearRequests,
   createSession,
+  DEFAULT_RESPONSE,
   getSession,
   removeClearListener,
   removeListener,
+  setResponse,
 } from "../store.js";
-import type { CapturedRequest } from "../types.js";
+import type { CapturedRequest, WebhookResponse } from "../types.js";
 
 const api = new Hono();
 const MAX_STREAMS = 64;
@@ -43,8 +46,7 @@ api.get("/api/sessions/:id", (c) => {
   }
 
   c.header("Cache-Control", "no-store");
-  // Captures are immutable. Appending or clearing always changes the last request.
-  const etag = `W/"${session.createdAt}-${session.requests.at(-1)?.id ?? "empty"}"`;
+  const etag = `W/"${session.createdAt}-${session.requests.at(-1)?.id ?? "empty"}-${session.response.revision}"`;
   c.header("ETag", etag);
   if (c.req.header("if-none-match") === etag) return c.body(null, 304);
   if (c.req.method === "HEAD") return c.body(null, 200);
@@ -53,7 +55,58 @@ api.get("/api/sessions/:id", (c) => {
     id: session.id,
     createdAt: session.createdAt,
     requests: session.requests,
+    response: session.response,
   });
+});
+
+api.get("/api/sessions/:id/response", (c) => {
+  const session = getSession(c.req.param("id"));
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  c.header("Cache-Control", "no-store");
+  return c.json(session.response);
+});
+
+api.put("/api/sessions/:id/response", async (c) => {
+  const id = c.req.param("id");
+  const session = getSession(id);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  // Allow for JSON escaping while bounding the incoming document itself.
+  const bytes = await readBody(c, 32 * 1024, "Response settings are too large.");
+  if (bytes && !(bytes instanceof Uint8Array)) return bytes;
+  let input: unknown;
+  try {
+    input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes ?? undefined));
+  } catch {
+    return c.json({ error: "Expected a JSON object." }, 400);
+  }
+  if (!input || typeof input !== "object") return c.json({ error: "Expected a JSON object." }, 400);
+  const { status, delayMs, body } = input as Record<string, unknown>;
+  if (typeof status !== "number" || !Number.isInteger(status) || status < 200 || status > 599) {
+    return c.json({ error: "Status must be an integer from 200 to 599." }, 400);
+  }
+  if (typeof delayMs !== "number" || !Number.isInteger(delayMs) || delayMs < 0 || delayMs > 30000) {
+    return c.json({ error: "Delay must be an integer from 0 to 30000 ms." }, 400);
+  }
+  if (typeof body !== "string") return c.json({ error: "Body must be a string." }, 400);
+  if (Buffer.byteLength(body) > 4096) return c.json({ error: "Response body exceeds 4 KiB." }, 413);
+  if ([204, 205, 304].includes(status) && body !== "") {
+    return c.json({ error: "This status requires an empty body." }, 400);
+  }
+  let contentType: WebhookResponse["contentType"] = "text/plain";
+  try {
+    JSON.parse(body);
+    contentType = "application/json";
+  } catch {
+    // Keep arbitrary text inert, including HTML.
+  }
+  if (getSession(id) !== session) return c.json({ error: "Session not found" }, 404);
+  return c.json(setResponse(session, { status, delayMs, body, contentType }));
+});
+
+api.delete("/api/sessions/:id/response", (c) => {
+  const session = getSession(c.req.param("id"));
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json(setResponse(session, DEFAULT_RESPONSE));
 });
 
 api.delete("/api/sessions/:id/requests", (c) => {
@@ -117,6 +170,7 @@ api.get("/api/sessions/:id/stream", (c) => {
       clearTimeout(expiryTimer);
       removeListener(sessionId, listener);
       removeClearListener(sessionId, onClear);
+      session.responseListeners.delete(onResponse);
       session.closeListeners.delete(close);
       pending.length = 0;
       wake?.();
@@ -142,10 +196,12 @@ api.get("/api/sessions/:id/stream", (c) => {
     };
     const listener = (data: CapturedRequest) => enqueue(frame("request", data, data.id));
     const onClear = () => enqueue(frame("cleared", { sessionId }));
+    const onResponse = (response: WebhookResponse) => enqueue(frame("response", response));
 
     // Subscribe before any await: requests/clears during replay are queued in order.
     stream.onAbort(stop);
     session.closeListeners.add(close);
+    session.responseListeners.add(onResponse);
     if (!addListener(sessionId, listener) || !addClearListener(sessionId, onClear)) {
       close();
       return;
@@ -177,6 +233,7 @@ api.get("/api/sessions/:id/stream", (c) => {
           sessionId,
           maxRequests: MAX_REQUESTS_PER_SESSION,
           maxBytes: MAX_SESSION_BYTES,
+          response: session.response,
         }),
       );
       for (const req of snapshot) {
