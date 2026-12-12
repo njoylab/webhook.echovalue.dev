@@ -8,8 +8,7 @@ Instant webhook testing. Get a unique URL, send requests, see them in real-time.
 - **Real-time updates** — requests appear instantly via Server-Sent Events (SSE)
 - **All HTTP methods** — GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS
 - **Full request capture** — method, headers, body, query params, IP, timestamp
-- **JSON pretty-printing** — JSON bodies are automatically formatted
-- **Dark/light mode** — follows system preference
+- **Raw and formatted JSON** — switch views without rounding large numbers or dropping duplicate keys
 - **No database** — everything is in-memory; ephemeral by design
 - **Self-hostable** — Docker image included
 
@@ -65,7 +64,15 @@ Creates a new webhook session.
 
 ### `GET /api/sessions/:id`
 
-Returns session metadata and all captured requests.
+Returns session metadata and all captured requests. Use `HEAD` to check existence
+without serializing the history. Send the previous `ETag` as `If-None-Match` to
+receive `304` while the history is unchanged.
+
+`queryEntries` contains ordered key/value pairs including repeated parameters.
+`queryParams` keeps the last value for each key for compatibility. UTF-8 bodies
+remain text. For `application/octet-stream`, invalid UTF-8 or bodies with NUL
+bytes, `bodyEncoding` is `"base64"` and `body` contains the encoded bytes.
+`size` counts the original bytes. Storage limits include the Base64 overhead.
 
 **Response:**
 ```json
@@ -79,6 +86,7 @@ Returns session metadata and all captured requests.
       "headers": { "content-type": "application/json" },
       "body": "{\"hello\": \"world\"}",
       "queryParams": {},
+      "queryEntries": [],
       "timestamp": 1774010492495,
       "contentType": "application/json",
       "ip": "1.2.3.4",
@@ -104,6 +112,8 @@ Every connection replays a fresh snapshot, including reconnects with `Last-Event
 Clients should deduplicate request IDs and apply the limits supplied by `reset`.
 Expired or evicted sessions close their streams. Connection limits return `429`
 with `Retry-After`; slow consumers are disconnected and can reconnect to resync.
+The inspector uses the stream for initial history. When the stream is refused,
+it displays the latest available snapshot and retries live updates after 15 seconds.
 
 ### `DELETE /api/sessions/:id/requests`
 
@@ -140,7 +150,8 @@ Health check endpoint for load balancers and container orchestrators.
 | Concurrent body reads | 32; excess uploads return 503 with Retry-After |
 | Body read timeout | 30 seconds total; unfinished uploads return 408 without being stored |
 | Rate-limit client counters | 10,000; new clients receive 503 at capacity until counters expire |
-| SSE connections | 16 total, 5 per session |
+| SSE connections | 64 total, 5 per session |
+| Shared SSE replay and queue budget | 64 MiB total, counting each active replay separately |
 | Pending data per SSE connection | 8 MiB or 128 events |
 | SSE write timeout | 15 seconds |
 

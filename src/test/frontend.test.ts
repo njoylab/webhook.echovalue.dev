@@ -29,6 +29,10 @@ class Element {
   addEventListener(name: string, handler: Handler) {
     this.handlers.set(name, handler);
   }
+  setAttribute(name: string, value: string) {
+    this.attributes.set(name, value);
+  }
+  attributes = new Map<string, string>();
   prepend(child: Element) {
     child.parent = this;
     this.children.unshift(child);
@@ -229,4 +233,58 @@ it("ignores a stale error response after the stream has recovered", async () => 
   await pending;
   assert.equal(page.get("status-text").textContent, "Connected");
   assert.equal(page.connections[0].readyState, 1);
+});
+
+it("uses HEAD first and shows the snapshot when live slots run out", async () => {
+  const methods: string[] = [];
+  const page = browser("/s/example12345", async (_, options) => {
+    methods.push(options?.method ?? "GET");
+    if (options?.method === "HEAD") return new Response(null);
+    if (new Headers(options?.headers).get("If-None-Match") === '"saved"') {
+      methods.push("unchanged");
+      return new Response(null, { status: 304 });
+    }
+    return Response.json({ requests: [request("saved")] }, { headers: { etag: '"saved"' } });
+  });
+  await flush();
+  assert.deepEqual(methods, ["HEAD"]);
+  page.connections[0].close();
+  await page.connections[0].emit("error");
+  assert.deepEqual(methods, ["HEAD", "GET"]);
+  assert.equal(page.get("request-count").textContent, 1);
+  assert.match(String(page.get("status-text").textContent), /snapshot/);
+  page.timers[0]();
+  page.connections[1].close();
+  await page.connections[1].emit("error");
+  assert.deepEqual(methods, ["HEAD", "GET", "GET", "unchanged"]);
+  assert.equal(page.get("request-count").textContent, 1);
+  page.timers[1]();
+  page.connections[2].emit("reset");
+  page.connections[2].emit("request", request("live"));
+  page.connections[2].emit("ready");
+  assert.equal(page.get("request-list-sidebar").children[0].dataset.id, "live");
+  assert.equal(page.get("status-text").textContent, "Connected");
+});
+
+it("preserves JSON tokens in both views and shows repeated query values", async () => {
+  const page = browser("/s/example12345", ok);
+  await flush();
+  const raw = String.raw` {"id":9007199254740993,"id":1.20e+3,"items":[{},[], "a,\"b"]} `;
+  page.connections[0].emit("request", {
+    ...request("payload", raw),
+    contentType: "application/json",
+    queryEntries: [
+      ["tag", "one"],
+      ["tag", "two"],
+    ],
+  });
+  assert.match(page.get("detail-request-content").innerHTML, /one.*two/);
+  const formatted = String(page.get("body-value").textContent);
+  assert.match(formatted, /\n {2}"id": 9007199254740993,\n {2}"id": 1\.20e\+3/);
+  assert.deepEqual(JSON.parse(formatted), JSON.parse(raw));
+  page.get("body-raw").handlers.get("click")?.();
+  assert.equal(page.get("body-value").textContent, raw);
+  assert.equal(page.get("body-raw").attributes.get("aria-pressed"), "true");
+  page.get("body-formatted").handlers.get("click")?.();
+  assert.equal(page.get("body-value").textContent, formatted);
 });

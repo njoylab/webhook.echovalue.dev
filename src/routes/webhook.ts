@@ -25,12 +25,10 @@ webhook.all("/w/:id", async (c) => {
 
   // Capture query params
   const url = new URL(c.req.url);
-  const queryParams: Record<string, string> = {};
-  url.searchParams.forEach((value, key) => {
-    queryParams[key] = value;
-  });
+  const queryEntries = [...url.searchParams.entries()];
+  // Keep the last-value map for API clients, and preserve order and duplicates separately.
+  const queryParams = Object.fromEntries(queryEntries);
 
-  // Capture body (raw text, regardless of content type)
   // Check Content-Length header first to reject oversized bodies early
   const contentLength = c.req.header("content-length");
   if (contentLength && Number(contentLength) > MAX_BODY_BYTES) {
@@ -39,6 +37,7 @@ webhook.all("/w/:id", async (c) => {
   }
 
   let body: string | null = null;
+  let bodyEncoding: "base64" | undefined;
   let size = 0;
   if (c.req.raw.body && c.req.method !== "GET" && c.req.method !== "HEAD") {
     if (activeBodyReads >= MAX_BODY_READS) {
@@ -66,7 +65,19 @@ webhook.all("/w/:id", async (c) => {
         bytes.set(value, size - value.byteLength);
       }
       if (timedOut) return c.json({ error: "Request body timed out." }, 408);
-      body = new TextDecoder().decode(bytes.subarray(0, size));
+      const payload = bytes.subarray(0, size);
+      const mediaType = headers["content-type"]?.split(";")[0].trim().toLowerCase();
+      if (mediaType !== "application/octet-stream" && !payload.includes(0)) {
+        try {
+          body = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(payload);
+        } catch {
+          // Invalid UTF-8 must round-trip without replacement characters.
+        }
+      }
+      if (body === null) {
+        body = Buffer.from(payload).toString("base64");
+        bodyEncoding = "base64";
+      }
     } catch {
       return c.json({ error: "Unable to read request body." }, 400);
     } finally {
@@ -83,7 +94,9 @@ webhook.all("/w/:id", async (c) => {
     method: c.req.method,
     headers,
     body,
+    bodyEncoding,
     queryParams,
+    queryEntries,
     timestamp: Date.now(),
     contentType,
     ip,

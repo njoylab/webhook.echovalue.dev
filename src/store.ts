@@ -85,7 +85,9 @@ export function addRequest(
 
   // Truncate body if too large
   let body = request.body;
-  if (body && Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) {
+  if (request.bodyEncoding === "base64") {
+    if (body && Buffer.byteLength(body, "base64") > MAX_BODY_BYTES) return null;
+  } else if (body && Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) {
     const marker = "\n... [truncated]";
     const bytes = Buffer.from(body).subarray(0, MAX_BODY_BYTES - Buffer.byteLength(marker));
     // Streaming decode omits an incomplete final UTF-8 code point.

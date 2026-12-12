@@ -49,7 +49,7 @@
 
   async function validateAndRender(sessionId) {
     try {
-      const res = await fetch(`/api/sessions/${sessionId}`);
+      const res = await fetch(`/api/sessions/${sessionId}`, { method: "HEAD" });
       if (res.status === 404) {
         showError(
           "Session not found",
@@ -213,7 +213,9 @@
       if (collapsible) collapsible.style.display = "none";
     });
 
+    let snapshotTag = null;
     function resetInspector() {
+      snapshotTag = null;
       requests = [];
       retainedBytes = 0;
       requestSizes.clear();
@@ -250,8 +252,11 @@
       try {
         const res = await fetch(`/api/sessions/${sessionId}/requests`, { method: "DELETE" });
         if (!res.ok) throw new Error(responseError(res));
-        // The ordered SSE "cleared" event resets the list. Resetting here as well
-        // could erase a newer request that arrived before the DELETE response.
+        // A live stream orders clears with new arrivals. Offline, invalidate any older snapshot.
+        if (eventSource.readyState === EventSource.CLOSED) {
+          version++;
+          resetInspector();
+        }
       } catch (error) {
         errorEl.textContent = error.message || "Unable to clear history. Please try again.";
         errorEl.hidden = false;
@@ -265,7 +270,7 @@
     let retryTimer;
     let checking = false;
     let disposed = false;
-    let readyVersion = 0;
+    let version = 0;
     const statusDot = document.getElementById("status-dot");
     const statusText = document.getElementById("status-text");
 
@@ -273,13 +278,14 @@
       if (disposed) return;
       eventSource = new EventSource(`/api/sessions/${sessionId}/stream`);
       eventSource.addEventListener("reset", (e) => {
+        version++;
         const limits = JSON.parse(e.data);
         maxRequests = limits.maxRequests || 100;
         maxBytes = limits.maxBytes || 8 * 1024 * 1024;
         resetInspector();
       });
       eventSource.addEventListener("ready", () => {
-        readyVersion++;
+        version++;
         statusDot.classList.remove("disconnected");
         statusText.textContent = "Connected";
       });
@@ -296,11 +302,15 @@
         statusText.textContent = "Reconnecting...";
         if (checking || disposed) return;
         checking = true;
-        const version = readyVersion;
+        const checkVersion = version;
+        const closed = eventSource.readyState === EventSource.CLOSED;
         let retrySeconds = 5;
         try {
-          const res = await fetch(`/api/sessions/${sessionId}`);
-          if (disposed || version !== readyVersion) return;
+          const res = await fetch(`/api/sessions/${sessionId}`, {
+            method: closed ? "GET" : "HEAD",
+            headers: closed && snapshotTag ? { "If-None-Match": snapshotTag } : {},
+          });
+          if (disposed || checkVersion !== version) return;
           if (res.status === 404) {
             disposed = true;
             eventSource.close();
@@ -312,12 +322,24 @@
             );
             return;
           }
-          if (!res.ok) {
+          if (!res.ok && res.status !== 304) {
             statusText.textContent = responseError(res);
             retrySeconds = Math.max(5, Math.min(300, Number(res.headers.get("Retry-After")) || 5));
+          } else if (closed) {
+            if (res.status !== 304) {
+              const { requests: history } = await res.json();
+              if (disposed || checkVersion !== version) return;
+              const previous = selectedId;
+              resetInspector();
+              for (const req of history) addRequest(req);
+              if (requestSizes.has(previous)) selectRequest(previous);
+              snapshotTag = res.headers.get("ETag");
+            }
+            retrySeconds = 15;
+            statusText.textContent = "Showing snapshot. Retrying live updates in 15s.";
           }
         } catch {
-          if (!disposed && version === readyVersion) {
+          if (!disposed && checkVersion === version) {
             statusText.textContent = "Connection lost. Retrying...";
           }
         } finally {
@@ -449,36 +471,69 @@
   // Detail panel
   // ==========================================
 
+  // Validate once, then indent the original tokens to preserve large numbers and duplicate keys.
+  function formatJson(raw) {
+    try {
+      JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    const tokens = /"(?:[^"\\]|\\.)*"|\{\s*\}|\[\s*\]|[^\s{}[\],:"]+|[{}[\],:]/g;
+    let result = "";
+    let depth = 0;
+    for (const [token] of raw.matchAll(tokens)) {
+      if (token === "}" || token === "]") {
+        depth--;
+        result += `\n${"  ".repeat(depth)}`;
+      }
+      result += token;
+      if (token === ":") result += " ";
+      if (token === "{" || token === "[") depth++;
+      if (token === "{" || token === "[" || token === ",") {
+        result += `\n${"  ".repeat(depth)}`;
+      }
+      if (depth > 64 || result.length > 4 * 1024 * 1024) return null;
+    }
+    return result;
+  }
+
   function renderDetail(req) {
     const container = document.getElementById("detail-request-content");
     const time = new Date(req.timestamp).toLocaleTimeString();
     const sizeStr = formatSize(req.size);
 
-    let bodySection = "";
-    if (req.body) {
-      let formattedBody = req.body;
-      if (req.contentType?.includes("json")) {
-        try {
-          formattedBody = JSON.stringify(JSON.parse(req.body), null, 2);
-        } catch {
-          // keep raw
-        }
-      }
-      bodySection = `
+    const binary = req.bodyEncoding === "base64";
+    const formatted =
+      !binary && req.body && req.contentType?.toLowerCase().includes("json")
+        ? formatJson(req.body)
+        : null;
+    const bodySection = req.body
+      ? `
         <div class="detail-section">
-          <div class="detail-section-title">Body</div>
-          <div class="code-block">${escapeHtml(formattedBody)}</div>
+          <div class="detail-section-title body-heading">
+            <span>Body${binary ? " · Base64" : ""}</span>
+            ${
+              formatted !== null
+                ? `
+              <div role="group" aria-label="JSON display">
+                <button class="btn-new-session" type="button" id="body-formatted" aria-pressed="true">Formatted</button>
+                <button class="btn-new-session" type="button" id="body-raw" aria-pressed="false">Raw</button>
+              </div>`
+                : ""
+            }
+          </div>
+          <div class="code-block" id="body-value"></div>
         </div>
-      `;
-    }
+      `
+      : "";
 
     let querySection = "";
-    const queryKeys = Object.keys(req.queryParams || {});
-    if (queryKeys.length > 0) {
-      const params = queryKeys
+    const entries = req.queryEntries ?? Object.entries(req.queryParams || {});
+    if (entries.length > 0) {
+      const params = entries
         .map(
-          (k) =>
-            `<span class="query-param"><span class="query-param-key">${escapeHtml(k)}</span><span class="query-param-value">${escapeHtml(req.queryParams[k])}</span></span>`,
+          ([key, value]) =>
+            `<span class="query-param"><span class="query-param-key">${escapeHtml(key)}</span><span class="query-param-value">${escapeHtml(value)}</span></span>`,
         )
         .join("");
       querySection = `
@@ -513,6 +568,21 @@
         </div>
       </div>
     `;
+
+    if (!req.body) return;
+    const bodyValue = document.getElementById("body-value");
+    bodyValue.textContent = formatted ?? req.body;
+    if (formatted !== null) {
+      const rawButton = document.getElementById("body-raw");
+      const formattedButton = document.getElementById("body-formatted");
+      function displayRaw(raw) {
+        bodyValue.textContent = raw ? req.body : formatted;
+        rawButton.setAttribute("aria-pressed", String(raw));
+        formattedButton.setAttribute("aria-pressed", String(!raw));
+      }
+      rawButton.addEventListener("click", () => displayRaw(true));
+      formattedButton.addEventListener("click", () => displayRaw(false));
+    }
   }
 
   // ==========================================

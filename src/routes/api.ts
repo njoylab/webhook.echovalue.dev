@@ -13,11 +13,13 @@ import {
 import type { CapturedRequest } from "../types.js";
 
 const api = new Hono();
-const MAX_STREAMS = 16;
+const MAX_STREAMS = 64;
 const MAX_STREAMS_PER_SESSION = 5;
-const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+const MAX_PENDING_BYTES = MAX_SESSION_BYTES;
+const MAX_STREAM_BYTES = 64 * 1024 * 1024;
 const MAX_PENDING_EVENTS = 128;
 let activeStreams = 0;
+let streamBytes = 0;
 
 // Create a new session
 api.post("/api/sessions", (c) => {
@@ -39,6 +41,13 @@ api.get("/api/sessions/:id", (c) => {
   if (!session) {
     return c.json({ error: "Session not found" }, 404);
   }
+
+  c.header("Cache-Control", "no-store");
+  // Captures are immutable. Appending or clearing always changes the last request.
+  const etag = `W/"${session.createdAt}-${session.requests.at(-1)?.id ?? "empty"}"`;
+  c.header("ETag", etag);
+  if (c.req.header("if-none-match") === etag) return c.body(null, 304);
+  if (c.req.method === "HEAD") return c.body(null, 200);
 
   return c.json({
     id: session.id,
@@ -73,7 +82,11 @@ api.get("/api/sessions/:id/stream", (c) => {
     });
   }
 
-  if (activeStreams >= MAX_STREAMS || session.closeListeners.size >= MAX_STREAMS_PER_SESSION) {
+  if (
+    activeStreams >= MAX_STREAMS ||
+    session.closeListeners.size >= MAX_STREAMS_PER_SESSION ||
+    streamBytes + session.storedBytes > MAX_STREAM_BYTES
+  ) {
     c.header("Retry-After", "5");
     return c.json({ error: "Too many live connections. Try again shortly." }, 429);
   }
@@ -86,6 +99,10 @@ api.get("/api/sessions/:id/stream", (c) => {
     let stopped = false;
     let wake: (() => void) | undefined;
     let pendingBytes = 0;
+    // A replay can retain requests even after the underlying session is cleared.
+    let replayBytes = session.storedBytes;
+    streamBytes += replayBytes;
+    const snapshot = [...session.requests];
     const pending: string[] = [];
     let pingInterval: ReturnType<typeof setInterval> | undefined;
     let expiryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -94,6 +111,8 @@ api.get("/api/sessions/:id/stream", (c) => {
       if (stopped) return;
       stopped = true;
       activeStreams--;
+      streamBytes -= replayBytes + pendingBytes;
+      snapshot.length = 0;
       clearInterval(pingInterval);
       clearTimeout(expiryTimer);
       removeListener(sessionId, listener);
@@ -107,11 +126,17 @@ api.get("/api/sessions/:id/stream", (c) => {
       `event: ${event}\ndata: ${JSON.stringify(data)}\n${id ? `id: ${id}\n` : ""}\n`;
     const enqueue = (message: string) => {
       if (stopped) return;
-      pendingBytes += Buffer.byteLength(message);
-      if (pendingBytes > MAX_PENDING_BYTES || pending.length >= MAX_PENDING_EVENTS) {
+      const bytes = Buffer.byteLength(message);
+      if (
+        pendingBytes + bytes > MAX_PENDING_BYTES ||
+        streamBytes + bytes > MAX_STREAM_BYTES ||
+        pending.length >= MAX_PENDING_EVENTS
+      ) {
         close();
         return;
       }
+      pendingBytes += bytes;
+      streamBytes += bytes;
       pending.push(message);
       wake?.();
     };
@@ -125,7 +150,6 @@ api.get("/api/sessions/:id/stream", (c) => {
       close();
       return;
     }
-    const snapshot = [...session.requests];
     expiryTimer = setTimeout(
       () => {
         getSession(sessionId); // Expire the store entry and all its streams together.
@@ -159,7 +183,10 @@ api.get("/api/sessions/:id/stream", (c) => {
         if (stopped) break;
         await write(frame("request", req, req.id));
       }
+      if (stopped) return;
       snapshot.length = 0;
+      streamBytes -= replayBytes;
+      replayBytes = 0;
       await write(frame("ready", { sessionId }));
       await write(`:${" ".repeat(2048)}\n\n`);
       while (!stopped) {
@@ -172,7 +199,10 @@ api.get("/api/sessions/:id/stream", (c) => {
           continue;
         }
         await write(message);
-        pendingBytes -= Buffer.byteLength(message);
+        if (stopped) break;
+        const bytes = Buffer.byteLength(message);
+        pendingBytes -= bytes;
+        streamBytes -= bytes;
       }
     } finally {
       stop();

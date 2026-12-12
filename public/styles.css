@@ -663,6 +663,20 @@ a:hover {
   border-bottom: 1px solid var(--border);
 }
 
+.body-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.body-heading [aria-pressed="true"] {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
 .code-block {
   background: var(--code-bg);
   border: 1px solid var(--border);

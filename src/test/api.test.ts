@@ -305,3 +305,68 @@ it("times out unfinished uploads, discards partial data and releases the slot", 
     clearSessions();
   }
 });
+
+it("validates sessions via HEAD without serializing the history", async () => {
+  const app = buildApp();
+  const { id } = await (await app.request("/api/sessions", { method: "POST" })).json();
+  await app.request(`/w/${id}`, { method: "POST", body: "payload" });
+  const res = await app.request(`/api/sessions/${id}`, { method: "HEAD" });
+  assert.equal(res.status, 200);
+  assert.equal(res.body, null);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  const etag = res.headers.get("etag");
+  assert.ok(etag);
+  const options = { headers: { "If-None-Match": etag } };
+  const path = `/api/sessions/${id}`;
+  assert.equal((await app.request(path, options)).status, 304);
+  await app.request(`/w/${id}`);
+  const updated = await app.request(path, options);
+  assert.equal(updated.status, 200);
+  assert.notEqual(updated.headers.get("etag"), etag);
+  await app.request(`${path}/requests`, { method: "DELETE" });
+  const cleared = await app.request(path, {
+    headers: { "If-None-Match": updated.headers.get("etag") ?? "" },
+  });
+  assert.equal(cleared.status, 200);
+  assert.deepEqual((await cleared.json()).requests, []);
+  assert.equal((await app.request("/api/sessions/missing", { method: "HEAD" })).status, 404);
+  clearSessions();
+});
+
+it("keeps repeated query values in order and preserves the legacy map", async () => {
+  const app = buildApp();
+  const { id } = await (await app.request("/api/sessions", { method: "POST" })).json();
+  await app.request(`/w/${id}?tag=one&empty=&tag=two%20words`);
+  const { requests } = await (await app.request(`/api/sessions/${id}`)).json();
+  assert.deepEqual(requests[0].queryParams, { tag: "two words", empty: "" });
+  assert.deepEqual(requests[0].queryEntries, [
+    ["tag", "one"],
+    ["empty", ""],
+    ["tag", "two words"],
+  ]);
+  clearSessions();
+});
+
+it("round-trips binary uploads up to 1 MiB and retains UTF-8 BOMs", async () => {
+  const app = buildApp();
+  const { id } = await (await app.request("/api/sessions", { method: "POST" })).json();
+  for (const [type, bytes] of [
+    ["application/octet-stream", new Uint8Array(1024 * 1024).fill(65)],
+    ["text/plain", Uint8Array.of(255, 65)],
+    ["text/plain", Uint8Array.of(65, 0, 66)],
+    ["text/plain", Uint8Array.of(239, 187, 191, 65)],
+  ] as const) {
+    const res = await app.request(`/w/${id}`, {
+      method: "POST",
+      headers: { "content-type": type },
+      body: bytes,
+    });
+    assert.equal(res.status, 200);
+    const { requests } = await (await app.request(`/api/sessions/${id}`)).json();
+    const req = requests.at(-1);
+    assert.equal(req.size, bytes.length);
+    assert.equal(req.bodyEncoding, bytes[0] === 239 ? undefined : "base64");
+    assert.deepEqual(Buffer.from(req.body, req.bodyEncoding), Buffer.from(bytes));
+  }
+  clearSessions();
+});

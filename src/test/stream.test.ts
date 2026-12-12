@@ -123,8 +123,24 @@ describe("SSE lifecycle", () => {
 });
 
 it("limits total live streams across sessions", { timeout: 2000 }, async () => {
-  for (let i = 0; i < 16; i++) await openStream(createSession().id);
+  for (let i = 0; i < 64; i++) await openStream(createSession().id);
   const { id } = createSession();
+  assert.equal((await app.request(`/api/sessions/${id}/stream`)).status, 429);
+  await readers[0].cancel();
+  await openStream(id);
+});
+
+it("bounds concurrent replays by bytes and releases reservations on abort", async () => {
+  const body = "x".repeat(1024 * 1024);
+  const sessions = [createSession(), createSession()];
+  for (const session of sessions) {
+    for (let i = 0; i < 7; i++) {
+      await app.request(`/w/${session.id}`, { method: "POST", body });
+    }
+  }
+  // Nine blocked 7 MiB replays fit. The tenth exceeds the shared limit.
+  for (let i = 0; i < 9; i++) await openStream(sessions[i % 2].id);
+  const { id } = sessions[1];
   assert.equal((await app.request(`/api/sessions/${id}/stream`)).status, 429);
   await readers[0].cancel();
   await openStream(id);
