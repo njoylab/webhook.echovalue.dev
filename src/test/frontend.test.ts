@@ -15,6 +15,11 @@ class Element {
   textContent: string | number = "";
   hidden = false;
   disabled = false;
+  value = "";
+  selected = false;
+  select() {
+    this.selected = true;
+  }
   children: Element[] = [];
   parent?: Element;
   handlers = new Map<string, Handler>();
@@ -42,7 +47,11 @@ class Element {
   }
 }
 
-function browser(path: string, fetcher: (url: string, options?: RequestInit) => Promise<Response>) {
+function browser(
+  path: string,
+  fetcher: (url: string, options?: RequestInit) => Promise<Response>,
+  writeText?: (text: string) => Promise<void>,
+) {
   const elements = new Map<string, Element>();
   const get = (id: string) => {
     if (!elements.has(id)) elements.set(id, new Element());
@@ -91,6 +100,8 @@ function browser(path: string, fetcher: (url: string, options?: RequestInit) => 
         ),
     },
     CSS: { escape: (value: string) => value },
+    navigator: { clipboard: writeText ? { writeText } : undefined },
+    btoa,
     TextEncoder,
     EventSource: EventSourceStub,
     fetch: fetcher,
@@ -287,4 +298,100 @@ it("preserves JSON tokens in both views and shows repeated query values", async 
   assert.equal(page.get("body-raw").attributes.get("aria-pressed"), "true");
   page.get("body-formatted").handlers.get("click")?.();
   assert.equal(page.get("body-value").textContent, formatted);
+});
+
+it("copies the selected request with raw JSON, quoting and ordered query parameters", async () => {
+  let command = "";
+  const page = browser("/s/example12345", ok, async (text) => {
+    command = text;
+  });
+  await flush();
+  const stream = page.connections[0];
+  const body = '{"name":"O\'Neil","id":9007199254740993}';
+  stream.emit("request", {
+    ...request("a", body),
+    method: "PATCH",
+    path: "/w/example12345?tag=a&tag=b&list[]=yes",
+    contentType: "application/json",
+    headers: {
+      Host: "irrelevant.test",
+      "X-Forwarded-For": "192.0.2.1",
+      "content-length": "123",
+      connection: "keep-alive, X-Hop",
+      "x-hop": "omit",
+      "content-type": "application/json",
+      "x-test": "a'b $HOME",
+      "x-empty": "",
+    },
+  });
+  const button = page.get("copy-request-curl");
+  assert.match(page.get("detail-request-content").innerHTML, /Copy as cURL/);
+  await button.handlers.get("click")?.();
+  assert.ok(
+    command.includes(
+      "--request 'PATCH' --url 'http://localhost/w/example12345?tag=a&tag=b&list[]=yes'",
+    ),
+  );
+  assert.ok(command.includes("-H 'x-test: a'\\''b $HOME'"));
+  assert.ok(command.includes("-H 'x-empty;'"));
+  assert.ok(command.includes("-H 'content-type: application/json'"));
+  assert.doesNotMatch(command, /irrelevant|x-forwarded|content-length|connection|x-hop/);
+  assert.ok(command.endsWith('--data-raw \'{"name":"O\'\\\'\'Neil","id":9007199254740993}\''));
+  assert.equal(button.textContent, "Copied!");
+  page.timers[0]();
+  assert.equal(button.textContent, "Copy as cURL");
+  stream.emit("request", { ...request("b"), method: "HEAD", body: null });
+  page.get("request-list-sidebar").children[0].handlers.get("click")?.();
+  await button.handlers.get("click")?.();
+  assert.match(command, /--head --url/);
+  assert.doesNotMatch(command, /--data|PATCH/);
+});
+
+it("uses stdin for binary, large and CRLF bodies and keeps leading @ literal", async () => {
+  let command = "";
+  const page = browser("/s/example12345", ok, async (text) => {
+    command = text;
+  });
+  await flush();
+  const stream = page.connections[0];
+  for (const [text, encoded] of [
+    ["/wAB", true],
+    ["€".repeat(70000), false],
+    ["x\r\ny", false],
+    ["@example", false],
+  ] as const) {
+    stream.emit("reset");
+    stream.emit("request", {
+      ...request("test", text),
+      bodyEncoding: encoded ? "base64" : undefined,
+    });
+    await page.get("copy-request-curl").handlers.get("click")?.();
+    assert.ok(command.includes("-H 'content-type:'"));
+    if (text === "@example") {
+      assert.ok(command.endsWith("--data-raw '@example'"));
+    } else {
+      assert.match(command, /^base64 -d <<'ECHOVALUE_BODY' \| curl /);
+      const data = command.split("--data-binary @-\n")[1].split("\nECHOVALUE_BODY")[0];
+      assert.deepEqual(Buffer.from(data, "base64"), Buffer.from(text, encoded ? "base64" : "utf8"));
+    }
+  }
+});
+
+it("offers manual copy for bodyless GET when clipboard is missing or denied", async () => {
+  for (const write of [
+    undefined,
+    async () => {
+      throw new Error("denied");
+    },
+  ]) {
+    const page = browser("/s/example12345", ok, write);
+    await flush();
+    page.connections[0].emit("request", { ...request("get"), method: "GET", body: null });
+    await page.get("copy-request-curl").handlers.get("click")?.();
+    const fallback = page.get("curl-fallback");
+    assert.equal(fallback.hidden, false);
+    assert.ok(fallback.selected);
+    assert.match(fallback.value, /--request 'GET'/);
+    assert.doesNotMatch(fallback.value, /--data/);
+  }
 });

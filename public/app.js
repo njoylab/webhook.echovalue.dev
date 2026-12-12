@@ -497,6 +497,98 @@
     return result;
   }
 
+  function shellQuote(value) {
+    return `'${value.replaceAll("'", "'\\''")}'`;
+  }
+
+  function buildCurl(req) {
+    const { protocol, host } = window.location;
+    const url = `${protocol}//${host}${req.path}`;
+    const method = req.method === "HEAD" ? "--head" : `--request ${shellQuote(req.method)}`;
+    const lines = [`curl -q --globoff --path-as-is ${method} --url ${shellQuote(url)}`];
+    const headers = new Map(
+      Object.entries(req.headers).map(([key, value]) => [key.toLowerCase(), value]),
+    );
+    const omit = new Set([
+      "host",
+      "content-length",
+      "connection",
+      "keep-alive",
+      "transfer-encoding",
+      "upgrade",
+      "expect",
+      "te",
+      "trailer",
+      "proxy-connection",
+      "proxy-authorization",
+      "proxy-authenticate",
+      "forwarded",
+      "via",
+      "x-real-ip",
+      "cf-connecting-ip",
+      "cf-ray",
+      "cf-visitor",
+    ]);
+    for (const name of headers.get("connection")?.split(",") ?? [])
+      omit.add(name.trim().toLowerCase());
+    for (const [key, value] of headers) {
+      if (omit.has(key) || key.startsWith("x-forwarded-")) continue;
+      const header = value === "" ? `${key};` : `${key}: ${value}`;
+      lines.push(`-H ${shellQuote(header)}`);
+    }
+    // Suppress defaults that curl would otherwise add to the captured request.
+    for (const key of ["accept", "user-agent"]) {
+      if (!headers.has(key)) lines.push(`-H '${key}:'`);
+    }
+    const separator = " \\\n  ";
+    if (req.body === null || req.method === "HEAD") return lines.join(separator);
+    if (!headers.has("content-type")) lines.push("-H 'content-type:'");
+
+    // Keep normal text readable. Use stdin for binary data, control bytes and long arguments.
+    if (req.bodyEncoding !== "base64" && req.size <= 65536 && !/[^\P{Cc}\n]/u.test(req.body)) {
+      lines.push(`--data-raw ${shellQuote(req.body)}`);
+      return lines.join(separator);
+    }
+    let base64 = req.body;
+    if (req.bodyEncoding !== "base64") {
+      const bytes = encoder.encode(req.body);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 8192) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      }
+      base64 = btoa(binary);
+    }
+    lines.push("--data-binary @-");
+    const wrapped = base64.match(/.{1,76}/g)?.join("\n") ?? "";
+    return `base64 -d <<'ECHOVALUE_BODY' | ${lines.join(separator)}\n${wrapped}\nECHOVALUE_BODY`;
+  }
+
+  function bindCopyCurl(req) {
+    const button = document.getElementById("copy-request-curl");
+    const fallback = document.getElementById("curl-fallback");
+    let timer;
+    button.addEventListener("click", async () => {
+      const command = buildCurl(req);
+      clearTimeout(timer);
+      button.disabled = true;
+      try {
+        await navigator.clipboard.writeText(command);
+        fallback.hidden = true;
+        button.textContent = "Copied!";
+      } catch {
+        button.textContent = "Copy manually";
+        fallback.value = command;
+        fallback.hidden = false;
+        fallback.select();
+      } finally {
+        button.disabled = false;
+        timer = setTimeout(() => {
+          button.textContent = "Copy as cURL";
+        }, 2000);
+      }
+    });
+  }
+
   function renderDetail(req) {
     const container = document.getElementById("detail-request-content");
     const time = new Date(req.timestamp).toLocaleTimeString();
@@ -554,8 +646,11 @@
           <span class="detail-method method-${req.method}">${escapeHtml(req.method)}</span>
           <span class="detail-time">${time}</span>
           ${sizeStr ? `<span class="detail-size">${sizeStr}</span>` : ""}
+          <button type="button" class="btn-new-session" id="copy-request-curl" aria-live="polite"
+            title="Includes request headers and body. Review before sharing.">Copy as cURL</button>
         </div>
         <div class="detail-ip">${escapeHtml(req.path || "/")}${req.ip ? ` &middot; ${escapeHtml(req.ip)}` : ""}</div>
+        <textarea id="curl-fallback" class="code-block" aria-label="cURL command for manual copying" rows="4" readonly hidden></textarea>
       </div>
       <div class="detail-section">
         ${querySection}
@@ -569,6 +664,7 @@
       </div>
     `;
 
+    bindCopyCurl(req);
     if (!req.body) return;
     const bodyValue = document.getElementById("body-value");
     bodyValue.textContent = formatted ?? req.body;

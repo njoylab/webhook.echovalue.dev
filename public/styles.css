@@ -593,6 +593,7 @@ a:hover {
 
 .detail-method-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem;
   margin-bottom: 0.5rem;
@@ -616,10 +617,23 @@ a:hover {
 .detail-size {
   font-size: 0.78rem;
   color: var(--text-muted);
+}
+
+#copy-request-curl {
   margin-left: auto;
+  justify-content: center;
+  min-width: 8rem;
+}
+
+#curl-fallback {
+  width: 100%;
+  margin-top: 0.75rem;
+  color: var(--text);
+  resize: vertical;
 }
 
 .detail-ip {
+  overflow-wrap: anywhere;
   font-size: 0.75rem;
   color: var(--text-muted);
 }

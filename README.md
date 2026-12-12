@@ -9,6 +9,10 @@ Instant webhook testing. Get a unique URL, send requests, see them in real-time.
 - **All HTTP methods** — GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS
 - **Full request capture** — method, headers, body, query params, IP, timestamp
 - **Raw and formatted JSON** — switch views without rounding large numbers or dropping duplicate keys
+- **Copy as cURL** — replay the selected request from a Unix shell against this webhook.
+  Review the command before sharing it. It includes the original query, body and application
+  headers, including credentials if present. Transport and proxy headers are omitted.
+  Binary and large payloads use `base64 -d` and standard input.
 - **No database** — everything is in-memory; ephemeral by design
 - **Self-hostable** — Docker image included
 
