@@ -264,6 +264,7 @@
                 ${renderInfoSection()}
               </div>
               <div id="detail-request-content" style="display:none"></div>
+              <p class="empty-hint"><a href="https://www.echovalue.dev/email-to-webhook/" target="_blank" rel="noopener noreferrer">Receive emails as webhooks</a> or <a href="https://www.echovalue.dev/cron-to-http-request/" target="_blank" rel="noopener noreferrer">schedule an HTTP POST</a> with the Webhook API.</p>
               <div id="detail-info-collapsible" style="display:none">
                 ${renderInfoSection(true)}
               </div>
