@@ -42,7 +42,12 @@ pages.get("/", (c) => {
   return c.html(indexHtml);
 });
 
-// Inspector page (same HTML, client-side routing)
+// The production proxy overrides Referrer-Policy. Set it before any session resources load.
+const inspectorHtml = indexHtml.replace(
+  "<head>",
+  '<head>\n  <meta name="referrer" content="no-referrer">',
+);
+
 pages.get("/s/:id", (c) => {
   c.header("X-Robots-Tag", "noindex, nofollow");
   // Session URLs grant access to captures. Keep them out of injected analytics and referrers.
@@ -51,9 +56,9 @@ pages.get("/s/:id", (c) => {
   c.header("Content-Security-Policy", "script-src 'self'");
   const session = getSession(c.req.param("id"));
   if (!session) {
-    return c.html(indexHtml); // Let client handle 404
+    return c.html(inspectorHtml); // Let client handle 404
   }
-  return c.html(indexHtml);
+  return c.html(inspectorHtml);
 });
 
 // Terms & Conditions

@@ -32,10 +32,13 @@ it("keeps inspector sessions out of the index", async () => {
 });
 
 it("keeps live and expired session URLs out of automatic analytics and referrers", async () => {
+  const referrerMeta = '<meta name="referrer" content="no-referrer">';
   const { id } = createSession();
   for (const path of [`/s/${id}`, "/s/expired"]) {
     const response = await pages.request(path);
     assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.ok(html.slice(0, html.indexOf("<link")).includes(referrerMeta));
     assert.equal(response.headers.get("cache-control"), "private, no-store, no-transform");
     assert.equal(response.headers.get("referrer-policy"), "no-referrer");
     assert.equal(response.headers.get("content-security-policy"), "script-src 'self'");
@@ -45,5 +48,6 @@ it("keeps live and expired session URLs out of automatic analytics and referrers
     const response = await pages.request(path);
     assert.doesNotMatch(response.headers.get("cache-control") ?? "", /no-transform/);
     assert.equal(response.headers.has("content-security-policy"), false);
+    assert.ok(!(await response.text()).includes(referrerMeta));
   }
 });
