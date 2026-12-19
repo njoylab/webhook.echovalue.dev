@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { after, it } from "node:test";
 import pages from "../routes/pages.js";
-import { stopCleanup } from "../store.js";
+import { clearSessions, createSession, stopCleanup } from "../store.js";
 
-after(() => stopCleanup());
+after(() => {
+  clearSessions();
+  stopCleanup();
+});
 
 it("advertises only canonical public pages in the sitemap", async () => {
   const robots = await pages.request("/robots.txt");
@@ -26,4 +29,21 @@ it("advertises only canonical public pages in the sitemap", async () => {
 it("keeps inspector sessions out of the index", async () => {
   const response = await pages.request("/s/example");
   assert.equal(response.headers.get("x-robots-tag"), "noindex, nofollow");
+});
+
+it("keeps live and expired session URLs out of automatic analytics and referrers", async () => {
+  const { id } = createSession();
+  for (const path of [`/s/${id}`, "/s/expired"]) {
+    const response = await pages.request(path);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "private, no-store, no-transform");
+    assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(response.headers.get("content-security-policy"), "script-src 'self'");
+  }
+
+  for (const path of ["/", "/terms"]) {
+    const response = await pages.request(path);
+    assert.doesNotMatch(response.headers.get("cache-control") ?? "", /no-transform/);
+    assert.equal(response.headers.has("content-security-policy"), false);
+  }
 });

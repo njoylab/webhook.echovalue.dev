@@ -45,6 +45,10 @@ pages.get("/", (c) => {
 // Inspector page (same HTML, client-side routing)
 pages.get("/s/:id", (c) => {
   c.header("X-Robots-Tag", "noindex, nofollow");
+  // Session URLs grant access to captures. Keep them out of injected analytics and referrers.
+  c.header("Cache-Control", "private, no-store, no-transform");
+  c.header("Referrer-Policy", "no-referrer");
+  c.header("Content-Security-Policy", "script-src 'self'");
   const session = getSession(c.req.param("id"));
   if (!session) {
     return c.html(indexHtml); // Let client handle 404
